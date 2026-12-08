@@ -41,3 +41,12 @@ test_write.txt
 browser-screenshots/
 *.agent_infra_tmp_*
 logs-*.txt
+
+# 前端构建缓存与临时产物
+*.timestamp-*
+*.tmpdir/
+dist-*/
+shot_*.png
+*.bak
+1_extracted/
+.probe_*
