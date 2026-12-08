@@ -1,0 +1,9 @@
+{
+  "name": "plexus-frontend",
+  "version": "0.1.0",
+  "description": "Plexus (万象互联) — 前端驱动层 (CLI + Web UI)",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ]
+}

@@ -1,0 +1,140 @@
+# -*- coding: utf-8 -*-
+"""
+server.py —— Plexus Harness Web 后端入口
+
+职责：
+  1. GET  /api/health  健康检查（返回当前模型与是否已配置 API key）
+  2. POST /api/run     接收前端任务，流式调用【真实大模型】并以 SSE 推回前端
+
+前端契约（src/api.ts）：
+  SSE 每条事件格式 ->  data: {"kind":"thinking|tool_call|tool_result|end","text":..., "detail":..., "step":N}\n\n
+
+配置：
+  在 backend/ 目录下建 .env 文件（或直接设系统环境变量）：
+      PLEXUS_MODEL=deepseek-chat
+      DEEPSEEK_API_KEY=sk-xxxxxxxx
+      OPENAI_BASE_URL=https://api.deepseek.com/v1     # 可选；用别的 OpenAI 兼容服务时改这里
+  启动：python -m plexus.server   （在 backend/ 目录下）
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+
+# --------------------------------------------------------------------------- #
+# 简易 .env 加载（不依赖 python-dotenv）
+# --------------------------------------------------------------------------- #
+def _load_env_file() -> None:
+    # backend/.env
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+_load_env_file()
+
+
+# --------------------------------------------------------------------------- #
+# App
+# --------------------------------------------------------------------------- #
+app = FastAPI(title="Plexus Harness")
+
+# 前端 dev server 在 localhost:5173，需要跨域
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _has_api_key() -> bool:
+    return bool(os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY"))
+
+
+def _sse(obj: dict) -> str:
+    """SSE 单条消息格式：data: <json>\\n\\n"""
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def build_llm():
+    """根据环境变量构建一个真实的 BaseChatModel（OpenAI 兼容协议）。"""
+    from plexus.model.adapters import openai_compatible
+
+    model = os.getenv("PLEXUS_MODEL", "deepseek-chat")
+    base_url = os.getenv("OPENAI_BASE_URL") or "https://api.deepseek.com/v1"
+    api_key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("OPENAI_API_KEY")
+    return openai_compatible(model=model, api_key=api_key, base_url=base_url)
+
+
+class RunRequest(BaseModel):
+    input: str
+    model: str | None = None
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok" if _has_api_key() else "no_key",
+        "model": os.getenv("PLEXUS_MODEL", "deepseek-chat"),
+        "has_api_key": _has_api_key(),
+    }
+
+
+@app.post("/api/run")
+async def run(req: RunRequest):
+    # 没配 key：不跑假数据，直接返回明确错误事件
+    if not _has_api_key():
+        async def no_key():
+            yield _sse({
+                "kind": "end",
+                "text": "未配置 API key：请在 backend/.env 填 DEEPSEEK_API_KEY 后重启后端",
+                "step": 1,
+            })
+        return StreamingResponse(no_key(), media_type="text/event-stream")
+
+    llm = build_llm()
+
+    async def event_stream():
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        messages = [
+            SystemMessage(
+                content="你是 Plexus Harness，一个插件化 Agent 运行时。"
+                        "请用简洁中文直接回答用户的问题或描述，不要假装调用工具。"
+            ),
+            HumanMessage(content=req.input),
+        ]
+        full = ""
+        try:
+            # 真实流式：逐 chunk 推给前端
+            async for chunk in llm.astream(messages):
+                text = getattr(chunk, "content", "") or ""
+                if text:
+                    full += text
+                    yield _sse({"kind": "thinking", "text": text, "step": 1})
+        except Exception as exc:  # noqa: BLE001
+            yield _sse({"kind": "end", "text": f"模型调用失败：{exc}", "step": 1})
+            return
+        yield _sse({"kind": "end", "text": full or "（空回复）", "step": 1})
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=8000)

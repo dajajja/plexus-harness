@@ -1,0 +1,93 @@
+# -*- coding: utf-8 -*-
+"""
+builtin.py —— 内置工具集（P3）
+
+一组开箱即用的工具，全部用 langchain 的 @tool 定义（自带 pydantic 参数校验）。
+按能力分三类：
+  - 计算：add / multiply
+  - 文件：read_file / write_file / list_dir（限定在沙箱目录内，防路径逃逸）
+  - 网络：web_fetch（拉取网页正文，需 httpx）
+
+安全默认关：文件工具只在指定的沙箱目录内工作，越界直接拒绝。
+"""
+from __future__ import annotations
+from pathlib import Path
+from typing import List
+
+from langchain_core.tools import BaseTool, tool
+
+from .result import ToolResult, truncate
+
+
+# ============ 计算工具 ============
+
+@tool
+def add(a: int, b: int) -> str:
+    """Add two integers and return their sum."""
+    return str(truncate(a + b))
+
+
+@tool
+def multiply(a: int, b: int) -> str:
+    """Multiply two integers and return the product."""
+    return str(truncate(a * b))
+
+
+# ============ 文件工具（沙箱目录约束） ============
+
+def make_file_tools(root: str | Path) -> List[BaseTool]:
+    """生成受限在 root 目录内的文件工具。
+
+    root 是沙箱工作目录；任何工具都无法读取/写入目录之外的文件，
+    这体现"安全默认关"——越界直接抛异常，由 harness 捕获回传给模型。
+    """
+    base = Path(root).resolve()
+
+    def _safe(path: str) -> Path:
+        """把相对路径解析到沙箱内，越界则拒绝。"""
+        full = (base / path).resolve()
+        if not str(full).startswith(str(base)):
+            raise PermissionError(f"路径越界，禁止访问: {path}")
+        return full
+
+    @tool
+    def read_file(path: str) -> str:
+        """Read a text file inside the sandbox workspace."""
+        p = _safe(path)
+        return str(truncate(p.read_text(encoding="utf-8")))
+
+    @tool
+    def write_file(path: str, content: str) -> str:
+        """Write content to a file inside the sandbox workspace."""
+        p = _safe(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"已写入 {path}（{len(content)} 字符）"
+
+    @tool
+    def list_dir(path: str = ".") -> str:
+        """List entries inside the sandbox workspace directory."""
+        p = _safe(path)
+        entries = [f"{e.name}{'/' if e.is_dir() else ''}" for e in p.iterdir()]
+        return str(truncate("\n".join(sorted(entries))))
+
+    return [read_file, write_file, list_dir]
+
+
+# ============ 网络工具 ============
+
+@tool
+def web_fetch(url: str) -> str:
+    """Fetch and return the text content of a web page (first 4000 chars)."""
+    import httpx
+    try:
+        resp = httpx.get(url, timeout=10, follow_redirects=True)
+        resp.raise_for_status()
+        return str(truncate(resp.text))
+    except Exception as exc:  # noqa: BLE001
+        return str(ToolResult(ok=False, error=str(exc)))
+
+
+def builtin_tools(workspace: str | Path = "./workspace") -> List[BaseTool]:
+    """返回完整内置工具集（计算 + 文件 + 网络）。"""
+    return [add, multiply, *make_file_tools(workspace), web_fetch]

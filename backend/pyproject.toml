@@ -1,0 +1,11 @@
+[project]
+name = "plexus-backend"
+version = "0.1.0"
+description = "Plexus (万象互联) — Agent Harness 后端内核"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100

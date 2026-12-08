@@ -1,0 +1,171 @@
+/**
+ * api.ts —— Plexus 后端 API 客户端
+ *
+ * 设计：探测 FastAPI 后端（GET /api/health）。
+ *  - 在线：真实调用 POST /api/run（SSE 流式返回真实大模型事件），
+ *    并使用 /api/sessions 系列接口读写**服务端会话日志**；
+ *  - 离线：不回退假数据，直接提示需要启动后端；会话退化为浏览器本地存储。
+ *
+ * 会话接口对应后端的事件溯源存储（header.json + 只追加的 log.jsonl）：
+ *   列出 GET /api/sessions · 读 GET /api/sessions/{id} · 建 POST /api/sessions
+ *   追加 POST /api/sessions/{id}/events · 改名 PATCH · 删除 DELETE
+ */
+
+import type { RunEvent, Settings } from './types';
+
+let cachedHealth: boolean | null = null;
+
+/** 探测后端是否在线（带缓存） */
+export async function isBackendUp(settings: Settings): Promise<boolean> {
+  if (cachedHealth !== null) return cachedHealth;
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 1500);
+    const res = await fetch(`${settings.apiBase}/api/health`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    cachedHealth = res.ok;
+  } catch {
+    cachedHealth = false;
+  }
+  return cachedHealth;
+}
+
+export function resetHealth(): void {
+  cachedHealth = null;
+}
+
+/**
+ * 执行一次构建，产出流式 RunEvent（真实后端）。
+ * 后端不在线时不跑假数据，直接给出连接错误事件。
+ */
+export async function* runBuild(
+  input: string,
+  model: string,
+  settings: Settings,
+  threadId: string,
+): AsyncGenerator<RunEvent> {
+  const up = await isBackendUp(settings);
+  if (!up) {
+    yield {
+      kind: 'end',
+      text: `未连接到后端（${settings.apiBase}）。请先启动 FastAPI 后端并在 backend/.env 配置 API key。`,
+      step: 1,
+    };
+    return;
+  }
+  yield* runRemote(input, model, settings.apiBase, threadId);
+}
+
+/** 调用 FastAPI SSE 端点，逐 chunk 解析事件 */
+async function* runRemote(
+  input: string,
+  model: string,
+  base: string,
+  threadId: string,
+): AsyncGenerator<RunEvent> {
+  const res = await fetch(`${base}/api/run`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ input, model, thread_id: threadId }),
+  });
+  if (!res.ok || !res.body) {
+    throw new Error(`后端返回 ${res.status}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    // SSE 行格式：data: {json}\n\n
+    const parts = buf.split('\n\n');
+    buf = parts.pop() ?? '';
+    for (const chunk of parts) {
+      const line = chunk.replace(/^data:\s*/, '').trim();
+      if (!line) continue;
+      try {
+        const ev = JSON.parse(line) as RunEvent;
+        yield ev;
+      } catch {
+        /* 忽略非 JSON 心跳行 */
+      }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------- //
+// 会话接口（服务端事件日志）
+// --------------------------------------------------------------------------- //
+
+/** 会话头（后端 header.json 的字段） */
+export interface SessionHeader {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  cwd?: string | null;
+  nextSeq: number;
+  eventCount: number;
+}
+
+/** 读一个会话的返回：头 + 事件日志（repaired 表示这次读取顺带做了崩溃修复） */
+export interface SessionSnapshot {
+  header: SessionHeader;
+  events: RunEvent[];
+  repaired: boolean;
+}
+
+async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`后端返回 ${res.status}${detail ? `：${detail.slice(0, 160)}` : ''}`);
+  }
+  return (await res.json()) as T;
+}
+
+/** 列出会话（只读会话头） */
+export async function listSessions(settings: Settings): Promise<SessionHeader[]> {
+  const data = await reqJson<{ sessions: SessionHeader[] }>(`${settings.apiBase}/api/sessions`);
+  return data.sessions ?? [];
+}
+
+/** 新建会话；传 id 时沿用客户端 id（离线会话迁移用，thread_id 不变） */
+export async function createSession(settings: Settings, title: string, id?: string): Promise<SessionHeader> {
+  const data = await reqJson<{ session: SessionHeader }>(`${settings.apiBase}/api/sessions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(id ? { title, id } : { title }),
+  });
+  return data.session;
+}
+
+/** 读一个会话（后端会顺带把崩在半途的 turn 补收尾） */
+export async function loadSession(settings: Settings, id: string): Promise<SessionSnapshot> {
+  return reqJson<SessionSnapshot>(`${settings.apiBase}/api/sessions/${encodeURIComponent(id)}`);
+}
+
+/** 追加事件（只追加；离线模式下不会调用） */
+export async function appendSessionEvents(settings: Settings, id: string, events: RunEvent[]): Promise<void> {
+  if (!events.length) return;
+  await reqJson(`${settings.apiBase}/api/sessions/${encodeURIComponent(id)}/events`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ events }),
+  });
+}
+
+/** 改名 */
+export async function renameSession(settings: Settings, id: string, title: string): Promise<void> {
+  await reqJson(`${settings.apiBase}/api/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+}
+
+/** 删除 */
+export async function deleteSession(settings: Settings, id: string): Promise<void> {
+  await reqJson(`${settings.apiBase}/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}

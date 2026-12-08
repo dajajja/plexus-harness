@@ -1,0 +1,149 @@
+# -*- coding: utf-8 -*-
+"""
+graph.py —— 主循环 Harness（基于 LangGraph StateGraph）
+
+核心是 ReAct 闭环：思考(agent) -> 行动(tools) -> 观察 -> 再思考 -> 结论(final)。
+LangGraph 用图把节点和条件边描述出来，天然支持 checkpoint 断点续跑（P3 接入）。
+
+节点：
+  agent —— 调模型推理；若模型返回工具调用，则转 tools，否则转 final
+  tools —— 依次执行模型请求的工具，结果写回 messages（观察）
+  final —— 提取最终结论文本
+
+硬上限：max_steps 步后强制进 final（防失控）。
+"""
+from __future__ import annotations
+from typing import Any, AsyncIterator, Dict, List, Optional
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.tools import BaseTool
+from langgraph.graph import END, START, StateGraph
+
+from ..model.messages import lc_to_message
+from ..model.provider import ModelProvider
+from .events import AgentEvent
+from .state import AgentState
+
+
+def create_harness(
+    model: ModelProvider,
+    tools: List[BaseTool],
+    *,
+    max_steps: int = 8,
+    checkpointer: Any = None,
+) -> Any:
+    """构建并编译一个 ReAct 主循环图。
+
+    - model        : 模型插件（LangChainModel）
+    - tools        : LangChain 工具列表（@tool 生成）
+    - max_steps    : 最大推理/工具循环步数
+    - checkpointer : LangGraph 检查点（传入 sqlite/memory saver 即支持断点续跑）
+    返回已 compile 的 LangGraph 图。
+    """
+    tools_map: Dict[str, BaseTool] = {t.name: t for t in tools}
+
+    # ---- 节点 1：思考（调模型）----
+    async def agent_node(state: AgentState) -> Dict[str, Any]:
+        # 把用户输入注入消息列表（只注入一次）；state 里存的是 LangChain 消息
+        lc_msgs = list(state.get("messages", []))
+        if not lc_msgs:
+            lc_msgs = [HumanMessage(content=state["input"])]
+        # 统一转回内部 ChatMessage 再交给模型插件
+        chat_msgs = [lc_to_message(m) for m in lc_msgs]
+        # 绑定工具 schema，让模型知道有哪些工具可用
+        resp = await model.chat(chat_msgs, tools=tools)
+        lc_msg = resp.message.to_lc()
+        return {"messages": [lc_msg], "step": state.get("step", 0) + 1}
+
+    # ---- 节点 2：行动（执行工具）----
+    async def tools_node(state: AgentState) -> Dict[str, Any]:
+        last = state["messages"][-1]          # 上一轮模型的 AIMessage
+        results = []
+        for tc in last.tool_calls:            # 模型请求的工具调用列表
+            tool = tools_map.get(tc["name"])
+            if tool is None:
+                out = f"[未知工具: {tc['name']}]"
+            else:
+                try:
+                    out = await tool.ainvoke(tc["args"])
+                except Exception as exc:      # 工具错误回传给模型自纠
+                    out = f"工具执行出错: {exc}"
+            results.append(
+                ToolMessage(content=str(out), tool_call_id=tc["id"])
+            )
+        return {"messages": results}
+
+    # ---- 节点 3：收尾（提取结论）----
+    async def final_node(state: AgentState) -> Dict[str, Any]:
+        last = state["messages"][-1]
+        return {"final": str(getattr(last, "content", "") or "")}
+
+    # ---- 条件边：走 tools 还是 final ----
+    def route(state: AgentState) -> str:
+        if state.get("step", 0) >= state["max_steps"]:
+            return "final"                      # 超步数，强制收尾
+        last = state["messages"][-1]
+        return "tools" if getattr(last, "tool_calls", None) else "final"
+
+    g = StateGraph(AgentState)
+    g.add_node("agent", agent_node)
+    g.add_node("tools", tools_node)
+    g.add_node("final", final_node)
+
+    g.add_edge(START, "agent")
+    g.add_conditional_edges("agent", route, {"tools": "tools", "final": "final"})
+    g.add_edge("tools", "agent")
+    g.add_edge("final", END)
+
+    return g.compile(checkpointer=checkpointer)
+
+
+class HarnessLoop:
+    """主循环的可运行封装：把图运行结果转成流式 AgentEvent。
+
+    用法：
+        loop = HarnessLoop(graph)
+        async for ev in loop.run("帮我算 2+3"):
+            print(ev.kind, ev.payload)
+    """
+
+    def __init__(self, graph: Any, *, max_steps: int = 8) -> None:
+        self.graph = graph
+        self.max_steps = max_steps
+
+    async def run(self, user_input: str, thread_id: str = "default") -> AsyncIterator[AgentEvent]:
+        """执行一次任务，流式产出事件。
+
+        thread_id 相同 = 同一会话；配合 checkpointer 可实现"杀掉进程后从断点续跑"。
+        """
+        initial: AgentState = {
+            "input": user_input,
+            "messages": [],
+            "model": "",
+            "step": 0,
+            "max_steps": self.max_steps,
+            "references": [],
+            "final": "",
+        }
+        config = {"configurable": {"thread_id": thread_id}}
+
+        seen = 0  # 已消费的消息数，用于取"新增"消息
+        async for state in self.graph.astream(initial, config=config, stream_mode="values"):
+            msgs = state.get("messages", [])
+            step = state.get("step", 0)
+            for m in msgs[seen:]:
+                if isinstance(m, AIMessage):
+                    # 纯文本 = 思考片段
+                    if m.content:
+                        yield AgentEvent("thinking", {"text": str(m.content)}, step)
+                    # 工具请求 = 思考 + 行动意图
+                    for tc in (m.tool_calls or []):
+                        yield AgentEvent("tool_call", {"name": tc["name"], "args": tc["args"]}, step)
+                elif isinstance(m, ToolMessage):
+                    yield AgentEvent("tool_result", {"content": str(m.content)}, step)
+            seen = len(msgs)
+            if state.get("final"):
+                break
+
+        final_text = state.get("final", "") if state else ""
+        yield AgentEvent("end", {"status": "final", "text": final_text}, step)
