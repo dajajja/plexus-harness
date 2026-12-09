@@ -19,10 +19,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..kernel import Kernel, Plugin, PluginContext
+from ..mcp import MCPManager
 from ..model import ModelPlugin, ModelSettings
 from ..observability import AgentLogger
 from ..scheduler import Job, Scheduler
-from ..skills import Skill, SkillRegistry
+from ..security.permissions import PermissionLevel, PermissionManager, preset_permissions
+from ..skills import Skill, SkillRegistry, default_skills_dir, load_skills_from_dir
+from ..tools import ToolRegistry
  
 
 # --------------------------------------------------------------------------- #
@@ -102,16 +105,55 @@ class SkillsPlugin(Plugin):
     deps = ["harness_core"]
     capabilities = ["skills.registry"]
 
-    def __init__(self, registry: SkillRegistry) -> None:
+    def __init__(self, registry: SkillRegistry, *,
+                 skills_dir: str | Path | None = None) -> None:
         self.registry = registry
+        self.skills_dir = Path(skills_dir) if skills_dir else None
+        self._builtin = builtin_skills()
 
     async def install(self, ctx: PluginContext) -> None:
-        for skill in builtin_skills():
+        for skill in self._builtin:
             if self.registry.find(skill.name) is None:
                 self.registry.register(skill)
+        loaded = self.reload_from_dir()
+        if loaded:
+            ctx.log(f"技能目录已加载: {[s.name for s in loaded]}")
 
     async def start(self, ctx: PluginContext) -> None:
         ctx.log(f"能力包已登记: {self.registry.list()}")
+
+    def reload_from_dir(self) -> List[Skill]:
+        """重新扫描技能目录：目录技能整体替换，内置技能缺失时补回。"""
+        if self.skills_dir is None:
+            return []
+        skills = load_skills_from_dir(self.skills_dir)
+        self.registry.replace_source("dir", skills)
+        for skill in self._builtin:
+            if self.registry.find(skill.name) is None:
+                self.registry.register(skill)
+        return skills
+
+
+class MCPPlugin(Plugin):
+    name = "mcp"
+    version = "0.1.0"
+    deps = ["harness_core"]
+    capabilities = ["mcp.tools"]
+
+    def __init__(self, manager: MCPManager) -> None:
+        self.manager = manager
+
+    async def start(self, ctx: PluginContext) -> None:
+        await self.manager.start()
+        info = self.manager.summary()
+        ctx.log(
+            f"MCP 已连接 {info['connected']}/{len(info['servers'])} 个 server，"
+            f"工具 {info['tool_count']} 个"
+        )
+
+    async def stop(self, ctx: PluginContext) -> None:
+        await self.manager.stop()
+        ctx.log("MCP 连接已关闭")
 
 
 class SchedulerPlugin(Plugin):
@@ -166,21 +208,46 @@ class SchedulerPlugin(Plugin):
 class Runtime:
     kernel: Kernel
     skills: SkillRegistry
+    tools: ToolRegistry
+    mcp: MCPManager
+    permissions: PermissionManager
     scheduler: Scheduler
     agent_log: AgentLogger
     model_settings: ModelSettings
     plugins: Dict[str, Plugin]
+    skills_dir: Optional[Path] = None
 
     async def start(self) -> None:
         # 能力门默认关：显式授予各插件声明的能力
         self.kernel.grant(
             "observability.events", "harness.loop",
-            "skills.registry", "scheduler", "model.access",
+            "skills.registry", "scheduler", "model.access", "mcp.tools",
         )
         await self.kernel.bootstrap()
+        # MCP 工具是启动过程中登记的，bootstrap 后统一补权限表
+        self.refresh_tool_permissions()
 
     async def stop(self) -> None:
         await self.kernel.shutdown()
+
+    # ---- 动态工具（MCP）与权限 ----
+    def refresh_tool_permissions(self) -> None:
+        """把 ToolRegistry 里的工具权限声明同步进 PermissionManager。"""
+        for name, level in self.tools.permission_map().items():
+            try:
+                self.permissions.require(name, PermissionLevel(level))
+            except ValueError:
+                self.permissions.require(name, PermissionLevel.FULL_ACCESS)
+
+    def dynamic_tools(self) -> List[Any]:
+        """运行时注册的工具（MCP 等），与内置工具合并后交给主循环。"""
+        return self.tools.list()
+
+    def reload_skills(self) -> List[Skill]:
+        plugin = self.plugins.get("skills")
+        if not isinstance(plugin, SkillsPlugin):
+            return []
+        return plugin.reload_from_dir()
 
     # ---- 能力包：按本次实际可用工具开启，缺工具的能力自动关闭 ----
     def sync_skills(self, tool_names: List[str]) -> List[Skill]:
@@ -188,6 +255,10 @@ class Runtime:
         for name in self.skills.list():
             skill = self.skills.find(name)
             if skill is None:
+                continue
+            # 用户在设置页手动关掉的技能，自动同步不再打开
+            if self.skills.is_manual_disabled(name):
+                self.skills.disable(name)
                 continue
             if skill.tools and set(skill.tools) <= available:
                 try:
@@ -213,16 +284,8 @@ class Runtime:
                 "started": self.kernel.started,
                 "capabilities": sorted(self.kernel.capabilities()),
             },
-            "skills": [
-                {
-                    "name": s.name,
-                    "enabled": s.enabled,
-                    "tools": list(s.tools),
-                    "deps": list(s.deps),
-                }
-                for s in (self.skills.find(n) for n in self.skills.list())
-                if s is not None
-            ],
+            "skills": self.skills.snapshot(),
+            "mcp": self.mcp.summary(),
             "scheduler": {
                 "running": self.scheduler.running,
                 "jobs": [
@@ -258,9 +321,15 @@ def build_runtime(
     scheduler_state_path: str | Path | None = None,
     kernel_config: Dict[str, dict] | None = None,
     model_settings: ModelSettings | None = None,
+    skills_dir: str | Path | None = None,
+    mcp_config_path: str | Path | None = None,
 ) -> Runtime:
     log = AgentLogger(agent_log_path)
     skills = SkillRegistry()
+    skills_path = Path(skills_dir) if skills_dir else default_skills_dir()
+    tools = ToolRegistry()
+    mcp = MCPManager(config_path=mcp_config_path, registry=tools)
+    permissions = preset_permissions()
     if scheduler_state_path is None:
         scheduler_state_path = os.getenv("PLEXUS_SCHEDULER_STATE") or (
             Path(__file__).resolve().parents[2] / "data" / "scheduler.json"
@@ -272,7 +341,8 @@ def build_runtime(
         "model": ModelPlugin(model_settings),
         "observability": ObservabilityPlugin(log),
         "harness_core": HarnessCorePlugin(max_steps=max_steps),
-        "skills": SkillsPlugin(skills),
+        "skills": SkillsPlugin(skills, skills_dir=skills_path),
+        "mcp": MCPPlugin(mcp),
         "scheduler": SchedulerPlugin(
             scheduler,
             session_flush=session_flush,
@@ -284,14 +354,21 @@ def build_runtime(
     overrides = kernel_config or {}
     for plugin in plugins.values():
         kernel.register(plugin, config=overrides.get(plugin.name))
-    return Runtime(
+    runtime = Runtime(
         kernel=kernel,
         skills=skills,
+        tools=tools,
+        mcp=mcp,
+        permissions=permissions,
         scheduler=scheduler,
         agent_log=log,
         model_settings=model_settings,
         plugins=plugins,
+        skills_dir=skills_path,
     )
+    # MCP 连接/断开时同步刷新权限表
+    mcp.on_change = runtime.refresh_tool_permissions
+    return runtime
 
 
 __all__ = [
@@ -301,6 +378,7 @@ __all__ = [
     "ObservabilityPlugin",
     "HarnessCorePlugin",
     "SkillsPlugin",
+    "MCPPlugin",
     "SchedulerPlugin",
     "ModelPlugin",
 ]

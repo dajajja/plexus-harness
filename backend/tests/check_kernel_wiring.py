@@ -37,7 +37,7 @@ async def main() -> None:
         )
         await rt.start()
         assert rt.kernel.started == [
-            "model", "observability", "harness_core", "skills", "scheduler",
+            "model", "observability", "harness_core", "skills", "mcp", "scheduler",
         ], rt.kernel.started
         assert "harness.loop" in rt.kernel.capabilities()
         assert "model.access" in rt.kernel.capabilities()

@@ -28,6 +28,7 @@ plexus-harness/
 │   │   ├── model/            # 模型层：多模型接入抽象
 │   │   ├── tools/            # 工具契约 + 内置工具集
 │   │   ├── skills/           # 技能层：多步骤工作流封装
+│   │   ├── mcp/              # MCP client：stdio / SSE / Streamable HTTP 接入
 │   │   ├── context/          # 上下文管理：压缩/外置/缓存/记忆
 │   │   ├── session/          # 会话：生命周期与持久化
 │   │   ├── sandbox/          # 沙箱：隔离执行/能力门
@@ -54,6 +55,66 @@ plexus-harness/
 - [x] P0–P7 业务代码已实现（微内核 / 主循环 / 模型 / 工具 / 技能 / 上下文 / 会话 / 沙箱 / 存储 / 委派 / 调度 / 可观测 / 安全）
 - [x] 后端验证脚本全绿（`tests/demo_p2..p7.py`、`tests/check_*.py`）
 - [x] 前端 CLI 与 Web UI 可构建（`frontend/apps/cli`、`frontend/apps/web`）
+- [x] MCP 接入（stdio / SSE / Streamable HTTP）与技能目录热加载已接入主循环
+
+## MCP 接入
+
+设置页「MCP 服务」可直接增删改、连接/断开 server；配置落在
+`backend/data/mcp_servers.json`（已 gitignore），格式兼容 Claude Desktop：
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "D:/work"],
+      "permission": "read_only",
+      "enabled": true,
+      "timeout": 60
+    },
+    "remote": {
+      "transport": "streamable_http",
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {"Authorization": "Bearer ..."}
+    }
+  }
+}
+```
+
+- `transport`：`stdio` / `sse` / `streamable_http`
+- `permission`：`read_only` / `workspace_write` / `full_access`，MCP 工具会按当前会话权限过滤（fail-closed）
+- 工具名统一为 `mcp__<server>__<tool>`，连接/断开时动态登记/摘除，无需重启后端
+- 相关接口：`GET /api/mcp/servers`、`PUT/DELETE /api/mcp/servers/{name}`、
+  `POST /api/mcp/servers/{name}/connect|disconnect`、`POST /api/mcp/reload`、`GET /api/mcp/tools`
+
+## 技能目录
+
+默认扫描 `backend/skills`（可用 `PLEXUS_SKILLS_DIR` 覆盖），支持两种形式：
+
+```
+backend/skills/
+├── git_workflow/
+│   └── SKILL.md
+└── review.md
+```
+
+`SKILL.md` 用 YAML frontmatter 描述元数据，正文会注入系统提示词：
+
+```markdown
+---
+name: git_workflow
+description: Git 提交与分支操作规范
+tools: [run_shell]
+deps: []
+enabled: false
+---
+提交前先跑 `git status`，确认没有遗漏文件再 commit。
+```
+
+设置页「技能」可查看内置能力包与目录技能、手动启停、重新扫描目录
+（`GET /api/skills`、`POST /api/skills/reload`、`POST /api/skills/{name}/enable|disable`）。
+手动关闭的技能不会被运行时自动重新打开。
 
 ### 验证方式
 
@@ -72,5 +133,7 @@ python tests/check_max_steps.py         # 步数兜底
 python tests/check_session_api.py       # 会话 API
 python tests/check_session_coordinator.py  # 会话落盘协调
 python tests/check_session_log.py       # 会话日志
+python tests/check_mcp_skills.py        # MCP 接入 + 技能目录
+python tests/check_kernel_wiring.py     # 内核插件 / 调度 / 可观测接线
 ```
 

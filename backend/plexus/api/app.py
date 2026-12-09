@@ -508,10 +508,10 @@ def _filter_tools_by_perm(all_tools, level):
 
     规则统一由 PermissionManager 决定：未登记工具默认按 FULL_ACCESS 处理，
     因此新增工具必须先登记，否则只读 / 工作区写不会放行它。
+    内置工具用 preset_permissions 的静态表；MCP 工具由 Runtime 在注册时
+    动态补进同一张表，所以这里统一取 _RUNTIME.permissions。
     """
-    from plexus.security.permissions import preset_permissions
-
-    pm = preset_permissions()
+    pm = _RUNTIME.permissions
     unknown = [t.name for t in all_tools if not pm.is_registered(t.name)]
     if unknown:
         print(f"   ⚠️ 未登记权限的工具（仅 Full access 可用）: {unknown}")
@@ -601,6 +601,119 @@ async def reload_kernel_plugin(name: str):
         "started": started,
         "plugins": _RUNTIME.kernel.started,
     }
+
+
+# --------------------------------------------------------------------------- #
+# 技能（Skills）：列表 / 手动开关 / 目录热重载
+# --------------------------------------------------------------------------- #
+
+@app.get("/api/skills")
+def list_skills():
+    return {
+        "skills": _RUNTIME.skills.snapshot(),
+        "dir": str(_RUNTIME.skills_dir) if _RUNTIME.skills_dir else None,
+    }
+
+
+@app.post("/api/skills/reload")
+def reload_skills():
+    loaded = _RUNTIME.reload_skills()
+    return {
+        "ok": True,
+        "loaded": [s.name for s in loaded],
+        "skills": _RUNTIME.skills.snapshot(),
+    }
+
+
+@app.post("/api/skills/{name}/enable")
+def enable_skill(name: str):
+    try:
+        skill = _RUNTIME.skills.enable(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "skill": skill.name, "skills": _RUNTIME.skills.snapshot()}
+
+
+@app.post("/api/skills/{name}/disable")
+def disable_skill(name: str):
+    if _RUNTIME.skills.find(name) is None:
+        raise HTTPException(status_code=404, detail=f"技能不存在：{name}")
+    _RUNTIME.skills.disable(name, manual=True)
+    return {"ok": True, "skill": name, "skills": _RUNTIME.skills.snapshot()}
+
+
+# --------------------------------------------------------------------------- #
+# MCP：server 配置 / 连接 / 工具
+# --------------------------------------------------------------------------- #
+
+class MCPServerRequest(BaseModel):
+    transport: str = "stdio"
+    command: str = ""
+    args: List[str] = []
+    env: Dict[str, str] = {}
+    cwd: Optional[str] = None
+    url: str = ""
+    headers: Dict[str, str] = {}
+    enabled: bool = True
+    permission: str = "full_access"
+    timeout: float = 60.0
+
+
+@app.get("/api/mcp/servers")
+def list_mcp_servers():
+    return _RUNTIME.mcp.summary()
+
+
+@app.put("/api/mcp/servers/{name}")
+async def upsert_mcp_server(name: str, req: MCPServerRequest):
+    try:
+        server = await _RUNTIME.mcp.upsert(name, req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _RUNTIME.refresh_tool_permissions()
+    return {"ok": server["status"] == "ready", "server": server,
+            "tools": _RUNTIME.tools.snapshot()}
+
+
+@app.delete("/api/mcp/servers/{name}")
+async def delete_mcp_server(name: str):
+    existed = await _RUNTIME.mcp.remove(name)
+    if not existed:
+        raise HTTPException(status_code=404, detail=f"MCP server 不存在：{name}")
+    _RUNTIME.refresh_tool_permissions()
+    return {"ok": True, "servers": _RUNTIME.mcp.snapshot()}
+
+
+@app.post("/api/mcp/servers/{name}/connect")
+async def connect_mcp_server(name: str):
+    try:
+        server = await _RUNTIME.mcp.connect(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    _RUNTIME.refresh_tool_permissions()
+    return {"ok": server["status"] == "ready", "server": server,
+            "tools": _RUNTIME.tools.snapshot()}
+
+
+@app.post("/api/mcp/servers/{name}/disconnect")
+async def disconnect_mcp_server(name: str):
+    server = await _RUNTIME.mcp.disconnect(name)
+    _RUNTIME.refresh_tool_permissions()
+    return {"ok": True, "server": server}
+
+
+@app.post("/api/mcp/reload")
+async def reload_mcp():
+    await _RUNTIME.mcp.reload()
+    _RUNTIME.refresh_tool_permissions()
+    return {"ok": True, **_RUNTIME.mcp.summary()}
+
+
+@app.get("/api/mcp/tools")
+def list_mcp_tools():
+    return {"tools": _RUNTIME.tools.snapshot(), "servers": _RUNTIME.mcp.snapshot()}
 
 
 @app.get("/api/models")
@@ -753,7 +866,10 @@ async def _run_subagent_once(
 
     llm = build_llm(model_name)
     model = LangChainModel(llm)
-    tools = _filter_tools_by_perm(builtin_tools(workspace), perm_level)
+    _RUNTIME.refresh_tool_permissions()
+    tools = _filter_tools_by_perm(
+        builtin_tools(workspace) + _RUNTIME.dynamic_tools(), perm_level
+    )
     system_prompt = render_system_prompt(
         model_name=model_name,
         perm_name=perm_label,
@@ -993,6 +1109,9 @@ async def run(req: RunRequest):
     perm_level = permission_level_from_label(req.perm)
     perm_label = permission_label(perm_level)
     all_tools = builtin_tools(workspace)
+    # MCP / 插件动态工具：连接中的 server 工具一起参与本轮
+    _RUNTIME.refresh_tool_permissions()
+    all_tools.extend(_RUNTIME.dynamic_tools())
     all_tools.append(make_recall_tool(_CONTEXT_STORAGE, session_id))
     # 子 Agent 委派：登记为 FULL_ACCESS 工具，低权限下会被过滤掉
     all_tools.append(_make_delegate_tool(

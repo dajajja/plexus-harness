@@ -170,6 +170,12 @@ export interface KernelStatus {
     capabilities: string[];
   };
   model?: ModelModuleStatus;
+  mcp?: {
+    connected: number;
+    tool_count: number;
+    servers: MCPServerInfo[];
+  };
+  skills?: SkillInfo[];
 }
 
 export async function fetchKernelStatus(settings: Settings): Promise<KernelStatus> {
@@ -337,4 +343,139 @@ export async function listApprovals(
     `${settings.apiBase}/api/approvals${q}`,
   );
   return data.approvals ?? [];
+}
+
+// --------------------------------------------------------------------------- //
+// MCP：server 配置 / 连接 / 工具
+// --------------------------------------------------------------------------- //
+
+export type MCPTransport = 'stdio' | 'sse' | 'streamable_http';
+export type MCPPermission = 'read_only' | 'workspace_write' | 'full_access';
+
+export interface MCPToolInfo {
+  name: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+}
+
+export interface MCPServerInfo {
+  name: string;
+  transport: MCPTransport;
+  enabled: boolean;
+  permission: MCPPermission;
+  /** ready / connecting / stopped / error */
+  status: string;
+  error?: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string | null;
+  url?: string;
+  headers?: Record<string, string>;
+  timeout?: number;
+  tools?: MCPToolInfo[];
+}
+
+export interface MCPSummary {
+  config_file: string;
+  servers: MCPServerInfo[];
+  connected: number;
+  tool_count: number;
+}
+
+export interface MCPServerInput {
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  cwd?: string | null;
+  url?: string;
+  headers?: Record<string, string>;
+  enabled?: boolean;
+  permission?: MCPPermission;
+  timeout?: number;
+}
+
+export async function fetchMCPServers(settings: Settings): Promise<MCPSummary> {
+  return reqJson<MCPSummary>(`${settings.apiBase}/api/mcp/servers`);
+}
+
+export async function saveMCPServer(
+  settings: Settings,
+  name: string,
+  input: MCPServerInput,
+): Promise<{ ok: boolean; server: MCPServerInfo; tools: unknown[] }> {
+  return reqJson(`${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+}
+
+export async function deleteMCPServer(settings: Settings, name: string): Promise<void> {
+  await reqJson(`${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function connectMCPServer(
+  settings: Settings,
+  name: string,
+): Promise<{ ok: boolean; server: MCPServerInfo }> {
+  return reqJson(`${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}/connect`, {
+    method: 'POST',
+  });
+}
+
+export async function disconnectMCPServer(
+  settings: Settings,
+  name: string,
+): Promise<{ ok: boolean; server: MCPServerInfo }> {
+  return reqJson(`${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}/disconnect`, {
+    method: 'POST',
+  });
+}
+
+export async function reloadMCP(settings: Settings): Promise<MCPSummary> {
+  return reqJson<MCPSummary>(`${settings.apiBase}/api/mcp/reload`, { method: 'POST' });
+}
+
+// --------------------------------------------------------------------------- //
+// 技能（Skills）：目录技能 + 内置能力包
+// --------------------------------------------------------------------------- //
+
+export interface SkillInfo {
+  name: string;
+  description: string;
+  enabled: boolean;
+  tools: string[];
+  deps: string[];
+  /** builtin / dir */
+  source: string;
+  manual_disabled: boolean;
+}
+
+export interface SkillList {
+  skills: SkillInfo[];
+  dir: string | null;
+}
+
+export async function fetchSkills(settings: Settings): Promise<SkillList> {
+  return reqJson<SkillList>(`${settings.apiBase}/api/skills`);
+}
+
+export async function reloadSkills(settings: Settings): Promise<SkillList & { loaded: string[] }> {
+  return reqJson(`${settings.apiBase}/api/skills/reload`, { method: 'POST' });
+}
+
+export async function enableSkill(settings: Settings, name: string): Promise<SkillList> {
+  return reqJson(`${settings.apiBase}/api/skills/${encodeURIComponent(name)}/enable`, {
+    method: 'POST',
+  });
+}
+
+export async function disableSkill(settings: Settings, name: string): Promise<SkillList> {
+  return reqJson(`${settings.apiBase}/api/skills/${encodeURIComponent(name)}/disable`, {
+    method: 'POST',
+  });
 }

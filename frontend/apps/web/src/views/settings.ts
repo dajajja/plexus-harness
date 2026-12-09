@@ -9,6 +9,8 @@ import { icon } from '../icons';
 import { fetchKernelStatus } from '../api';
 import { renderGeneralSettings } from '../components/general-settings';
 import { renderModelModule } from '../components/model-module';
+import { renderMCPModule } from '../components/mcp-module';
+import { renderSkillsModule } from '../components/skills-module';
 import { createDesktopPet } from '../components/desktop-pet';
 import type { Settings } from '../types';
 
@@ -135,6 +137,26 @@ export function renderSettings(s: Settings, h: SettingsHandlers): HTMLElement {
           <span class="settings-nav-arrow">›</span>
         </button>
 
+        <button class="settings-nav-item" type="button" data-module="mcp">
+          <span class="settings-nav-icon">${icon('code', 18)}</span>
+          <span class="settings-nav-text">
+            <span class="settings-nav-title">MCP 服务</span>
+            <span class="settings-nav-desc">接入 stdio / SSE / HTTP 工具服务，连接与权限管理</span>
+          </span>
+          <span class="settings-nav-meta" data-role="mcp-meta">检测中…</span>
+          <span class="settings-nav-arrow">›</span>
+        </button>
+
+        <button class="settings-nav-item" type="button" data-module="skills">
+          <span class="settings-nav-icon">${icon('build', 18)}</span>
+          <span class="settings-nav-text">
+            <span class="settings-nav-title">技能</span>
+            <span class="settings-nav-desc">内置能力包与 skills 目录：查看、启停、热重载</span>
+          </span>
+          <span class="settings-nav-meta" data-role="skills-meta">检测中…</span>
+          <span class="settings-nav-arrow">›</span>
+        </button>
+
         <button class="settings-nav-item" type="button" data-module="pet">
           <span class="settings-nav-icon">${icon('folder', 18)}</span>
           <span class="settings-nav-text">
@@ -157,19 +179,40 @@ export function renderSettings(s: Settings, h: SettingsHandlers): HTMLElement {
 
   // 模型模块状态：只用于列表右侧摘要，点开后再由模块自己刷新
   const modelMeta = page.querySelector<HTMLElement>('[data-role="model-meta"]')!;
+  const mcpMeta = page.querySelector<HTMLElement>('[data-role="mcp-meta"]')!;
+  const skillsMeta = page.querySelector<HTMLElement>('[data-role="skills-meta"]')!;
   void (async () => {
     try {
       const status = await fetchKernelStatus(s);
       if (!status.kernel.started.includes('model') || !status.model) {
         modelMeta.textContent = '未启用';
-        return;
+      } else {
+        const provider = status.model.provider === 'ollama' ? 'Ollama 本地'
+          : status.model.provider === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容';
+        modelMeta.textContent = `${provider} · ${status.model.model || '未选择模型'}`;
+        modelMeta.classList.add('on');
       }
-      const provider = status.model.provider === 'ollama' ? 'Ollama 本地'
-        : status.model.provider === 'anthropic' ? 'Anthropic 兼容' : 'OpenAI 兼容';
-      modelMeta.textContent = `${provider} · ${status.model.model || '未选择模型'}`;
-      modelMeta.classList.add('on');
+
+      if (!status.kernel.started.includes('mcp') || !status.mcp) {
+        mcpMeta.textContent = '未启用';
+      } else {
+        mcpMeta.textContent = status.mcp.connected
+          ? `${status.mcp.connected}/${status.mcp.servers.length} 已连接 · ${status.mcp.tool_count} 工具`
+          : '未连接';
+        mcpMeta.classList.toggle('on', status.mcp.connected > 0);
+      }
+
+      if (!status.kernel.started.includes('skills') || !status.skills) {
+        skillsMeta.textContent = '未启用';
+      } else {
+        const enabled = status.skills.filter((s) => s.enabled).length;
+        skillsMeta.textContent = `${enabled}/${status.skills.length} 已启用`;
+        skillsMeta.classList.toggle('on', enabled > 0);
+      }
     } catch {
       modelMeta.textContent = '后端离线';
+      mcpMeta.textContent = '后端离线';
+      skillsMeta.textContent = '后端离线';
     }
   })();
 
@@ -220,6 +263,30 @@ export function renderSettings(s: Settings, h: SettingsHandlers): HTMLElement {
           anthropicModels: values.anthropicModels,
         });
       },
+    });
+  });
+
+  page.querySelector('[data-module="mcp"]')!.addEventListener('click', () => {
+    const mcpModule = renderMCPModule(s);
+    openModuleModal({
+      title: 'MCP 服务',
+      sub: '配置本地或远程 MCP server；操作即时保存，工具接入后按权限过滤。',
+      content: mcpModule.el,
+      saveLabel: '完成',
+      onClosed: () => mcpModule.destroy(),
+      onSave: async () => { /* 增删改在模块内即时提交 */ },
+    });
+  });
+
+  page.querySelector('[data-module="skills"]')!.addEventListener('click', () => {
+    const skillsModule = renderSkillsModule(s);
+    openModuleModal({
+      title: '技能',
+      sub: '查看内置能力包与技能目录；手动关闭的技能不会被运行时自动打开。',
+      content: skillsModule.el,
+      saveLabel: '完成',
+      onClosed: () => skillsModule.destroy(),
+      onSave: async () => { /* 启停与重载在模块内即时提交 */ },
     });
   });
 

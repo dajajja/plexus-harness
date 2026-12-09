@@ -20,6 +20,7 @@ class Skill:
     - tools       : 该能力依赖的内置工具名
     - deps        : 依赖的其他能力名
     - enabled     : 能力门，默认 False（安全默认关，需显式 enable）
+    - source      : 来源（builtin = 代码内置；dir = 从技能目录加载）
     """
     name: str
     description: str
@@ -27,7 +28,8 @@ class Skill:
     tools: List[str] = field(default_factory=list)
     deps: List[str] = field(default_factory=list)
     enabled: bool = False
+    source: str = "builtin"
 
     def __repr__(self) -> str:
         gate = "ON " if self.enabled else "OFF"
-        return f"<Skill {self.name} [{gate}]>"
+        return f"<Skill {self.name} [{gate}] {self.source}>"
