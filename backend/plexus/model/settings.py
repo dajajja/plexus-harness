@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 """模型接入配置与运行时构建。
 
-这里收拢了原先散落在 server.py 里的模型相关逻辑：
+这里收拢了原先散落在 api/app.py 里的模型相关逻辑：
   - 读取 / 保存 model_config.json（不落 API key）
   - 把 API key 写进 backend/.env，并支持运行中热加载
   - 根据 provider 切换 Ollama / OpenAI 兼容环境变量
   - 构建 LangChain BaseChatModel、探测远端模型列表
 
-server.py 只保留 HTTP 适配，不再自己实现模型配置。
+api/app.py 只保留 HTTP 适配，不再自己实现模型配置。
 """
 from __future__ import annotations
 

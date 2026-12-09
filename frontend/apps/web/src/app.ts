@@ -706,7 +706,7 @@ export function createApp(root: HTMLElement): void {
     if (isBackendStale()) {
       // 旧后端没有会话日志接口：会话仍在本地，但耗时这类统计会不准。
       // 直接跳过同步 —— 否则接下来的 404 会把这个提示覆盖掉。
-      toast('后端是旧版本：请重启 backend（python -m plexus.server）后刷新，耗时统计才准');
+      toast('后端是旧版本：请重启 backend（python main.py）后刷新，耗时统计才准');
       return;
     }
     try {

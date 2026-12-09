@@ -12,7 +12,7 @@ HITLManager 提供审批队列：
   pending() / history()       —— 查询待审批 / 历史记录
   resolve(id)                 —— 同步取出结果
 
-持久化：传入 store_path 时，审批记录会原子写到磁盘（默认由 server.py 启用），
+持久化：传入 store_path 时，审批记录会原子写到磁盘（默认由 plexus.api.app 启用），
 服务重启后历史仍在；重启前仍处于 pending 的审批会标记为 interrupted
 （那一轮运行已随进程结束，不可能再被唤醒，保留 pending 只会变成僵尸）。
 

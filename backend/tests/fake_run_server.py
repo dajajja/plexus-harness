@@ -2,7 +2,7 @@
 """
 fake_run_server.py —— 用假模型起一个真后端，端到端验证 /api/run 的落盘行为
 
-不联网、不花钱：把 server.build_llm 换成按剧本返回的假模型，
+不联网、不花钱：把 plexus.api.app.build_llm 换成按剧本返回的假模型，
 然后用真 uvicorn + 真 HTTP 打 /api/run，检查它有没有按事件溯源的方式
 把 user / thinking / tool_call / tool_result / assistant / end 写进会话日志。
 
@@ -28,7 +28,7 @@ from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E4
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
-from plexus import server  # noqa: E402
+import plexus.api.app as server  # noqa: E402
 
 
 #: PLEXUS_FAKE_MODE=always-tool 时永远只回工具调用（用来验证"步数保险丝"那条路径）

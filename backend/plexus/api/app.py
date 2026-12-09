@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-server.py —— Plexus Harness Web 后端入口
+api/app.py —— Plexus Harness HTTP / SSE 接口层
 
 职责：
   1. GET    /api/health            健康检查（返回当前模型与是否已配置 API key）
@@ -25,7 +25,7 @@ server.py —— Plexus Harness Web 后端入口
       DEEPSEEK_API_KEY=sk-xxxxxxxx
       OPENAI_BASE_URL=https://api.deepseek.com/v1     # 可选；用别的 OpenAI 兼容服务时改这里
       PLEXUS_MAX_STEPS=200                            # 可选；单轮步数保险丝（防失控，正常不用调）
-  启动：python -m plexus.server   （在 backend/ 目录下）
+  启动：python main.py            （在 backend/ 目录下）
 """
 from __future__ import annotations
 
@@ -37,10 +37,10 @@ import time
 import uuid
 from pathlib import Path
 
-# 直接用 `python plexus/server.py` 跑时，sys.path[0] 是 plexus/ 而不是 backend/，
-# 这里把 backend/ 补进去，省得 import plexus 失败（`python -m plexus.server` 不受影响）。
-if __package__ in (None, "") and str(Path(__file__).resolve().parent.parent) not in sys.path:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# 直接用 `python plexus/api/app.py` 跑时，sys.path[0] 是 api/ 而不是 backend/，
+# 这里把 backend/ 补进去，省得 import plexus 失败（`python -m plexus.api.app` 不受影响）。
+if __package__ in (None, "") and str(Path(__file__).resolve().parents[2]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from typing import Any, Dict, List, Optional
 
@@ -52,7 +52,7 @@ from pydantic import BaseModel
 
 # --------------------------------------------------------------------------- #
 # 模型模块：.env 加载、配置读写、环境切换、模型工厂全部收拢到
-# plexus.model.settings。server 只保留 HTTP 适配与向后兼容的薄封装。
+# plexus.model.settings。api 层只保留 HTTP 适配与向后兼容的薄封装。
 # --------------------------------------------------------------------------- #
 from plexus.model.settings import (  # noqa: E402
     ModelSettings,
@@ -66,7 +66,7 @@ def _load_env_file() -> None:
     # setdefault 静默失效，启动后仍然拿旧 key 去请求（表现为 401 invalid_api_key）。
     # 其他配置保留显式进程环境优先，方便测试/多实例覆盖（如 PLEXUS_SESSIONS_DIR）。
     key_vars = {"DEEPSEEK_API_KEY", "OPENAI_API_KEY"}
-    env_path = Path(__file__).resolve().parent.parent / ".env"
+    env_path = Path(__file__).resolve().parents[2] / ".env"
     for key, value in read_env_file(env_path).items():
         if key in key_vars:
             os.environ[key] = value
@@ -80,8 +80,8 @@ _MODEL = ModelSettings()
 _MODEL.apply()
 
 
-# 兼容旧调用点 / 测试里的 monkeypatch（例如 tests/check_history_replay.py
-# 会直接替换 server.build_llm）。
+# 测试里的 monkeypatch 入口（例如 tests/check_history_replay.py
+# 会直接替换 plexus.api.app.build_llm）。
 def _load_runtime_config() -> Dict[str, Any]:
     return _MODEL.load()
 
@@ -105,8 +105,8 @@ from plexus.hitl.manager import HITLManager  # noqa: E402
 from plexus.observability.tracer import Tracer  # noqa: E402
 
 # 默认会话目录锚在 backend/ 下（绝对路径）：相对路径会跟着"启动时的工作目录"跑，
-# 从 IDE 直接跑 server.py 时会落到 backend/plexus/sessions，非常难找。
-_DEFAULT_SESSIONS_DIR = Path(__file__).resolve().parent.parent / "sessions"
+# 从 IDE 直接跑脚本时会落到 backend/plexus/sessions，非常难找。
+_DEFAULT_SESSIONS_DIR = Path(__file__).resolve().parents[2] / "sessions"
 _SESSIONS = SessionLogStore(os.getenv("PLEXUS_SESSIONS_DIR") or _DEFAULT_SESSIONS_DIR)
 # 写协调器：事件先进缓冲，由固定窗口批量落盘；turn 边界用 flush() 做屏障。
 _COORDINATOR = SessionWriteCoordinator(
@@ -118,7 +118,7 @@ _COORDINATOR = SessionWriteCoordinator(
 # 长对话外置：被上下文预算裁掉的历史落到 backend/data/context/，可按 key 召回。
 from plexus.storage import FileStorage  # noqa: E402
 
-_DEFAULT_CONTEXT_DIR = Path(__file__).resolve().parent.parent / "data" / "context"
+_DEFAULT_CONTEXT_DIR = Path(__file__).resolve().parents[2] / "data" / "context"
 _CONTEXT_STORAGE = FileStorage(os.getenv("PLEXUS_CONTEXT_DIR") or _DEFAULT_CONTEXT_DIR)
 
 # 全局唯一的 LangGraph checkpointer：同一服务进程内，
@@ -130,7 +130,7 @@ _CHECKPOINTER = build_checkpointer()
 # 全局审批队列：/api/run 里挂到图上，前端通过 /api/approvals/{id} 给出决定。
 # 落盘到 backend/data/approvals.json：审批历史可审计；服务重启时上一进程遗留的
 # pending 会被标记为 interrupted（那一轮运行已经随进程结束，不会再有僵尸审批）。
-_DEFAULT_APPROVALS_PATH = Path(__file__).resolve().parent.parent / "data" / "approvals.json"
+_DEFAULT_APPROVALS_PATH = Path(__file__).resolve().parents[2] / "data" / "approvals.json"
 _HITL = HITLManager(os.getenv("PLEXUS_APPROVALS_PATH") or _DEFAULT_APPROVALS_PATH)
 
 # --------------------------------------------------------------------------- #
@@ -139,8 +139,8 @@ _HITL = HITLManager(os.getenv("PLEXUS_APPROVALS_PATH") or _DEFAULT_APPROVALS_PAT
 # --------------------------------------------------------------------------- #
 from plexus.runtime import build_runtime  # noqa: E402
 
-_DEFAULT_AGENT_LOG = Path(__file__).resolve().parent.parent / "data" / "agent_events.jsonl"
-_DEFAULT_KERNEL_CONFIG = Path(__file__).resolve().parent.parent / "data" / "kernel_config.json"
+_DEFAULT_AGENT_LOG = Path(__file__).resolve().parents[2] / "data" / "agent_events.jsonl"
+_DEFAULT_KERNEL_CONFIG = Path(__file__).resolve().parents[2] / "data" / "kernel_config.json"
 
 
 def _kernel_config_path() -> Path:
@@ -1265,7 +1265,7 @@ async def run(req: RunRequest):
             # trace 落盘：一次运行一份 JSON，失败不影响主流程
             try:
                 tracer.end_span(turn_span)
-                trace_dir = Path(__file__).resolve().parent.parent / "data" / "traces"
+                trace_dir = Path(__file__).resolve().parents[2] / "data" / "traces"
                 trace_dir.mkdir(parents=True, exist_ok=True)
                 path = trace_dir / f"{session_id}-{int(time.time() * 1000)}.json"
                 path.write_text(

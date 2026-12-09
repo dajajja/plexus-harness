@@ -20,8 +20,10 @@
 plexus-harness/
 ├── backend/                  # Python 后端（Agent Harness 内核）
 │   ├── pyproject.toml        # 项目元数据
+│   ├── main.py               # 应用启动入口
 │   ├── plexus/               # 主包
 │   │   ├── kernel/           # 微内核：插件注册/生命周期/依赖注入/事件
+│   │   ├── runtime/          # 运行时：插件装配与依赖注入
 │   │   ├── harness/          # 主循环：Plan-Execute-Observe
 │   │   ├── model/            # 模型层：多模型接入抽象
 │   │   ├── tools/            # 工具契约 + 内置工具集
@@ -32,15 +34,16 @@ plexus-harness/
 │   │   ├── storage/          # 存储：KV/文件/SQLite
 │   │   ├── delegation/       # 委派：子代理生成与回收
 │   │   ├── scheduler/        # 调度：定时/周期任务
+│   │   ├── security/         # 安全：权限/密钥
+│   │   ├── hitl/             # 人工审批与干预
 │   │   ├── observability/    # 可观测：trace/审计
-│   │   └── security/         # 安全：权限/HITL/密钥
+│   │   └── api/              # HTTP / SSE 接口层
 │   ├── tests/                # 后端测试
-│   └── examples/             # 示例任务
+│   └── workspace/            # Agent 工作空间
 ├── frontend/                 # TypeScript 前端（驱动层）
-│   ├── apps/
-│   │   ├── cli/              # CLI：plexus run <task>
-│   │   └── web/              # Web UI：实时可视化
-│   └── src/                  # 前端共享库
+│   └── apps/
+│       ├── cli/              # CLI：plexus run <task>
+│       └── web/              # Web UI：实时可视化
 ├── docs/                     # 架构/设计文档
 └── README.md
 ```
@@ -56,6 +59,8 @@ plexus-harness/
 
 ```bash
 cd backend
+python main.py            # 启动后端（默认 127.0.0.1:8001）
+
 python tests/demo_p2.py   # 主循环 ReAct 闭环
 python tests/demo_p3.py   # 工具集 / 存储 / 会话 / checkpoint 续跑
 python tests/demo_p4.py   # 上下文管理 / 子 Agent 编排 / 能力包
@@ -69,6 +74,3 @@ python tests/check_session_coordinator.py  # 会话落盘协调
 python tests/check_session_log.py       # 会话日志
 ```
 
-## 配套文档
-
-- 详细开发计划书见主目录：`deepharness-style-agent-plan.md`

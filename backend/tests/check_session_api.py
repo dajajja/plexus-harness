@@ -15,13 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# 存储目录必须在 import server 之前指定（模块级单例按环境变量建）
+# 存储目录必须在 import plexus.api.app 之前指定（模块级单例按环境变量建）
 TMP = Path(tempfile.mkdtemp(prefix="plexus-api-"))
 os.environ["PLEXUS_SESSIONS_DIR"] = str(TMP)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from plexus.server import app  # noqa: E402
+from plexus.api.app import app  # noqa: E402
 
 FAILED = 0
 
@@ -44,7 +44,7 @@ def main() -> int:
         check("立刻能在列表里看到", [s["id"] for s in client.get("/api/sessions").json()["sessions"]] == [sid])
 
         print("----- 会话目录锚定（跟启动时的工作目录无关）-----")
-        from plexus.server import _SESSIONS
+        from plexus.api.app import _SESSIONS
         check("默认会话目录是绝对路径", Path(str(_SESSIONS.root)).is_absolute(), str(_SESSIONS.root))
 
         print("----- 新建后立刻读（懒物化，曾经 500）-----")

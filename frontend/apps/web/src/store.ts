@@ -10,7 +10,7 @@
  *
  * 介质：DSH 用每会话一个 JSONL/SQLite；浏览器里用 localStorage 够用且不需要后端在线。
  * 要跨设备 / 多客户端共享，把这两个函数换成后端 `plexus.session.store.SessionStore` 即可
- * （P3 已经写好文件系统实现，server.py 目前没用它）。
+ * （P3 已经写好文件系统实现，api/app.py 目前没用它）。
  */
 
 import type { RunEvent, RunRecord } from './types';

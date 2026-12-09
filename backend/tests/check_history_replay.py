@@ -28,7 +28,7 @@ os.environ["PLEXUS_HITL"] = "0"
 from langchain_core.messages import AIMessage  # noqa: E402
 from langgraph.checkpoint.memory import MemorySaver  # noqa: E402
 
-import plexus.server as server  # noqa: E402
+import plexus.api.app as server  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 FAILED = 0

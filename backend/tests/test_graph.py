@@ -14,7 +14,7 @@ for line in env_path.read_text(encoding="utf-8").splitlines():
     k, v = line.split("=", 1)
     os.environ.setdefault(k.strip(), v.strip())
 
-from plexus.server import build_llm
+from plexus.api.app import build_llm
 from plexus.model.provider import LangChainModel
 from plexus.tools.builtin import builtin_tools
 from plexus.harness.graph import create_harness, HarnessLoop

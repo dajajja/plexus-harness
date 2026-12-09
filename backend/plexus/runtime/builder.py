@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
-"""runtime.py —— 把微内核、能力包、调度器、可观测性接成一个运行时
+"""runtime/builder.py —— 把微内核、能力包、调度器、可观测性接成一个运行时
 
-server.py 启动时构建一次，负责：
+api/app.py 启动时构建一次，负责：
   - Kernel 插件生命周期（harness_core / skills / scheduler / observability）
   - SkillRegistry 的能力门：按本次实际可用的工具集自动 enable/disable
   - Scheduler 的真实后台任务（会话批量落盘、审批历史清理）
   - AgentLogger 的结构化事件落盘
 
 这些能力此前都是独立模块，没有被主循环使用；本模块是唯一的接线点，
-保持 server.py 只做 HTTP/SSE 适配，不重复实现业务。
+保持 api 层只做 HTTP/SSE 适配，不重复实现业务。
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from .kernel import Kernel, Plugin, PluginContext
-from .model import ModelPlugin, ModelSettings
-from .observability import AgentLogger
-from .scheduler import Job, Scheduler
-from .skills import Skill, SkillRegistry
+from ..kernel import Kernel, Plugin, PluginContext
+from ..model import ModelPlugin, ModelSettings
+from ..observability import AgentLogger
+from ..scheduler import Job, Scheduler
+from ..skills import Skill, SkillRegistry
  
 
 # --------------------------------------------------------------------------- #
@@ -263,7 +263,7 @@ def build_runtime(
     skills = SkillRegistry()
     if scheduler_state_path is None:
         scheduler_state_path = os.getenv("PLEXUS_SCHEDULER_STATE") or (
-            Path(__file__).resolve().parent.parent / "data" / "scheduler.json"
+            Path(__file__).resolve().parents[2] / "data" / "scheduler.json"
         )
     scheduler = Scheduler(state_path=scheduler_state_path)
     model_settings = model_settings or ModelSettings()

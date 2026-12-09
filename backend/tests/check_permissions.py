@@ -14,7 +14,7 @@ from plexus.security import (  # noqa: E402
     permission_level_from_label,
     preset_permissions,
 )
-from plexus.server import _filter_tools_by_perm  # noqa: E402
+from plexus.api.app import _filter_tools_by_perm  # noqa: E402
 from plexus.tools.builtin import builtin_tools  # noqa: E402
 
 FAILED = 0
