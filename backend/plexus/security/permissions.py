@@ -70,7 +70,10 @@ def preset_permissions() -> PermissionManager:
     """内置工具的预设权限表。"""
     pm = PermissionManager(default_level=PermissionLevel.FULL_ACCESS)
     # 只读：默认即可
-    for t in ("read_file", "list_dir", "add", "multiply", "web_fetch", "recall_context"):
+    for t in (
+        "read_file", "list_dir", "add", "multiply", "web_fetch",
+        "recall_context", "load_skill",
+    ):
         pm.require(t, PermissionLevel.READ_ONLY)
     # 工作区写：需要写权限
     pm.require("write_file", PermissionLevel.WORKSPACE_WRITE)

@@ -450,14 +450,29 @@ export interface SkillInfo {
   enabled: boolean;
   tools: string[];
   deps: string[];
-  /** builtin / dir */
+  /** builtin / dir / remote */
   source: string;
+  /** 来源优先级：高优先级同名技能覆盖低优先级 */
+  priority: number;
   manual_disabled: boolean;
+}
+
+/** 技能来源（Provider）的运行状态 */
+export interface SkillProviderInfo {
+  id: string;
+  priority: number;
+  /** 目录来源的扫描路径 */
+  path?: string;
+  /** 远程来源的清单地址 */
+  url?: string;
+  /** 本轮发现失败的原因 */
+  error?: string | null;
 }
 
 export interface SkillList {
   skills: SkillInfo[];
-  dir: string | null;
+  dir?: string | null;
+  providers?: SkillProviderInfo[];
 }
 
 export async function fetchSkills(settings: Settings): Promise<SkillList> {

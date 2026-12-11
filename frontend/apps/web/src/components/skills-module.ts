@@ -12,6 +12,8 @@ import {
   fetchSkills,
   reloadSkills,
   type SkillInfo,
+  type SkillList,
+  type SkillProviderInfo,
 } from '../api';
 import type { Settings } from '../types';
 
@@ -31,6 +33,7 @@ function esc(v: unknown): string {
 const SOURCE_LABEL: Record<string, string> = {
   builtin: '内置',
   dir: '技能目录',
+  remote: '远程',
 };
 
 export function renderSkillsModule(settings: Settings): SkillsModuleHandle {
@@ -46,12 +49,14 @@ export function renderSkillsModule(settings: Settings): SkillsModuleHandle {
     <div class="mcp-msg" data-role="msg"></div>
     <div class="skills-list" data-role="list"></div>
     <div class="s-tip" data-role="dir-tip"></div>
+    <div class="skill-providers" data-role="providers"></div>
   `;
 
   const summaryEl = root.querySelector<HTMLElement>('[data-role="summary"]')!;
   const msgEl = root.querySelector<HTMLElement>('[data-role="msg"]')!;
   const listEl = root.querySelector<HTMLElement>('[data-role="list"]')!;
   const dirTip = root.querySelector<HTMLElement>('[data-role="dir-tip"]')!;
+  const providersEl = root.querySelector<HTMLElement>('[data-role="providers"]')!;
 
   let skills: SkillInfo[] = [];
   let busy = false;
@@ -93,7 +98,25 @@ export function renderSkillsModule(settings: Settings): SkillsModuleHandle {
     `).join('');
   }
 
-  function apply(data: { skills: SkillInfo[]; dir?: string | null }): void {
+  function renderProviders(providers: SkillProviderInfo[] | undefined): void {
+    if (!providers?.length) {
+      providersEl.innerHTML = '';
+      return;
+    }
+    providersEl.innerHTML = `
+      <span class="skill-meta-label">来源</span>
+      ${providers.map((p) => {
+        const label = SOURCE_LABEL[p.id] ?? p.id;
+        const where = p.path ?? p.url ?? '';
+        const detail = p.error ? `发现失败：${p.error}` : where;
+        return `<span class="mcp-badge${p.error ? ' warn' : ''}" title="${esc(detail)}">
+          ${esc(label)} · P${p.priority}${p.error ? ' · 失败' : ''}
+        </span>`;
+      }).join('')}
+    `;
+  }
+
+  function apply(data: SkillList): void {
     skills = data.skills ?? [];
     const enabled = skills.filter((s) => s.enabled).length;
     summaryEl.textContent = `${skills.length} 个技能，${enabled} 个已启用`;
@@ -103,6 +126,7 @@ export function renderSkillsModule(settings: Settings): SkillsModuleHandle {
         ? `技能目录：${data.dir}（支持 <name>/SKILL.md 与平铺 <name>.md）`
         : '未配置技能目录';
     }
+    renderProviders(data.providers);
     renderList();
   }
 

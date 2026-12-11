@@ -20,7 +20,8 @@ class Skill:
     - tools       : 该能力依赖的内置工具名
     - deps        : 依赖的其他能力名
     - enabled     : 能力门，默认 False（安全默认关，需显式 enable）
-    - source      : 来源（builtin = 代码内置；dir = 从技能目录加载）
+    - source      : 来源（builtin = 代码内置；dir = 技能目录；remote = 远程清单）
+    - priority    : 同名技能的优先级，由 SkillProvider 决定，数值越大越优先
     """
     name: str
     description: str
@@ -29,6 +30,7 @@ class Skill:
     deps: List[str] = field(default_factory=list)
     enabled: bool = False
     source: str = "builtin"
+    priority: int = 0
 
     def __repr__(self) -> str:
         gate = "ON " if self.enabled else "OFF"

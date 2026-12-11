@@ -75,6 +75,7 @@ def render_system_prompt(sections: List[PromptSection] = SECTIONS,
                          model_name: str | None = None,
                          perm_name: str | None = None,
                          tool_names: list[str] | None = None,
+                         skill_catalog: list[str] | None = None,
                          skill_instructions: list[str] | None = None) -> str:
     # 小模型不知道自己被部署成什么名字（权重里只有底座信息），
     # 显式注入当前模型名，用户问「你是什么模型」才能如实回答。
@@ -95,12 +96,16 @@ def render_system_prompt(sections: List[PromptSection] = SECTIONS,
             "harness:available-tools", -97,
             TOOL_TMPL.format(tools=' / '.join(tool_names)),
         ))
-    if skill_instructions:
-        # 能力包指令来自 SkillRegistry（能力门已按可用工具开启），保持简短，
-        # 避免小模型被过长的附加说明带偏。
+    catalog = list(skill_catalog or [])
+    if not catalog and skill_instructions:
+        # 兼容旧调用：旧参数传的是完整指令，新代码应传 skill_catalog。
+        catalog = list(skill_instructions)
+    if catalog:
+        # 只注入技能目录，正文由 load_skill 按需加载，避免每轮塞满提示词。
         all_sections.append(PromptSection(
-            "skills:enabled", 180,
-            "已启用能力包：" + " ".join(skill_instructions),
+            "skills:catalog", 180,
+            "可用技能目录（需要时先调用 load_skill 加载完整指令，再按指令执行）：\n"
+            + "\n".join(catalog),
         ))
     parts = [s.text.strip() for s in sorted(all_sections, key=lambda s: s.order) if s.text.strip()]
     return "\n\n".join(parts)

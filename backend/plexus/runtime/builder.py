@@ -3,7 +3,7 @@
 
 api/app.py 启动时构建一次，负责：
   - Kernel 插件生命周期（harness_core / skills / scheduler / observability）
-  - SkillRegistry 的能力门：按本次实际可用的工具集自动 enable/disable
+  - 技能三层：Provider 发现 → Registry 注册/去重/优先级 → Consumer 按需加载
   - Scheduler 的真实后台任务（会话批量落盘、审批历史清理）
   - AgentLogger 的结构化事件落盘
 
@@ -24,7 +24,14 @@ from ..model import ModelPlugin, ModelSettings
 from ..observability import AgentLogger
 from ..scheduler import Job, Scheduler
 from ..security.permissions import PermissionLevel, PermissionManager, preset_permissions
-from ..skills import Skill, SkillRegistry, default_skills_dir, load_skills_from_dir
+from ..skills import (
+    Skill,
+    SkillConsumer,
+    SkillManager,
+    SkillRegistry,
+    default_providers,
+    default_skills_dir,
+)
 from ..tools import ToolRegistry
  
 
@@ -105,33 +112,24 @@ class SkillsPlugin(Plugin):
     deps = ["harness_core"]
     capabilities = ["skills.registry"]
 
-    def __init__(self, registry: SkillRegistry, *,
-                 skills_dir: str | Path | None = None) -> None:
-        self.registry = registry
-        self.skills_dir = Path(skills_dir) if skills_dir else None
-        self._builtin = builtin_skills()
+    def __init__(self, manager: SkillManager) -> None:
+        self.manager = manager
 
     async def install(self, ctx: PluginContext) -> None:
-        for skill in self._builtin:
-            if self.registry.find(skill.name) is None:
-                self.registry.register(skill)
-        loaded = self.reload_from_dir()
+        loaded = self.manager.reload()
         if loaded:
-            ctx.log(f"技能目录已加载: {[s.name for s in loaded]}")
+            ctx.log(f"技能已加载: {[s.name for s in loaded]}")
+        for info in self.manager.snapshot():
+            if info.get("error"):
+                ctx.log(f"技能来源 {info['id']} 加载失败: {info['error']}")
 
     async def start(self, ctx: PluginContext) -> None:
-        ctx.log(f"能力包已登记: {self.registry.list()}")
+        ctx.log(f"能力包已登记: {self.manager.registry.list()}")
 
     def reload_from_dir(self) -> List[Skill]:
-        """重新扫描技能目录：目录技能整体替换，内置技能缺失时补回。"""
-        if self.skills_dir is None:
-            return []
-        skills = load_skills_from_dir(self.skills_dir)
-        self.registry.replace_source("dir", skills)
-        for skill in self._builtin:
-            if self.registry.find(skill.name) is None:
-                self.registry.register(skill)
-        return skills
+        """重新发现全部 Provider，返回其中来自目录的技能（兼容旧 API）。"""
+        loaded = self.manager.reload()
+        return [skill for skill in loaded if skill.source == "dir"]
 
 
 class MCPPlugin(Plugin):
@@ -208,6 +206,8 @@ class SchedulerPlugin(Plugin):
 class Runtime:
     kernel: Kernel
     skills: SkillRegistry
+    skill_manager: SkillManager
+    skill_consumer: SkillConsumer
     tools: ToolRegistry
     mcp: MCPManager
     permissions: PermissionManager
@@ -274,7 +274,17 @@ class Runtime:
         ]
 
     def skill_instructions(self, tool_names: List[str]) -> List[str]:
+        """兼容旧调用：返回已启用技能的完整指令。新代码用 skill_catalog。"""
         return [s.instructions for s in self.sync_skills(tool_names) if s.instructions]
+
+    def skill_catalog(self, tool_names: List[str]) -> List[str]:
+        """按可用工具同步能力门，返回给模型的技能目录（不含正文）。"""
+        self.sync_skills(tool_names)
+        return self.skill_consumer.render_catalog()
+
+    def load_skill_tool(self) -> Any:
+        """构造本轮可用的 load_skill 工具。"""
+        return self.skill_consumer.make_load_tool()
 
     # ---- 状态快照（/api/kernel/status 与测试用） ----
     def status(self) -> Dict[str, Any]:
@@ -285,6 +295,7 @@ class Runtime:
                 "capabilities": sorted(self.kernel.capabilities()),
             },
             "skills": self.skills.snapshot(),
+            "skill_providers": self.skill_manager.snapshot(),
             "mcp": self.mcp.summary(),
             "scheduler": {
                 "running": self.scheduler.running,
@@ -327,6 +338,11 @@ def build_runtime(
     log = AgentLogger(agent_log_path)
     skills = SkillRegistry()
     skills_path = Path(skills_dir) if skills_dir else default_skills_dir()
+    skill_manager = SkillManager(
+        skills,
+        default_providers(builtin_skills(), skills_dir=skills_path),
+    )
+    skill_consumer = SkillConsumer(skills)
     tools = ToolRegistry()
     mcp = MCPManager(config_path=mcp_config_path, registry=tools)
     permissions = preset_permissions()
@@ -341,7 +357,7 @@ def build_runtime(
         "model": ModelPlugin(model_settings),
         "observability": ObservabilityPlugin(log),
         "harness_core": HarnessCorePlugin(max_steps=max_steps),
-        "skills": SkillsPlugin(skills, skills_dir=skills_path),
+        "skills": SkillsPlugin(skill_manager),
         "mcp": MCPPlugin(mcp),
         "scheduler": SchedulerPlugin(
             scheduler,
@@ -357,6 +373,8 @@ def build_runtime(
     runtime = Runtime(
         kernel=kernel,
         skills=skills,
+        skill_manager=skill_manager,
+        skill_consumer=skill_consumer,
         tools=tools,
         mcp=mcp,
         permissions=permissions,

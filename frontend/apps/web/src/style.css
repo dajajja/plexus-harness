@@ -669,6 +669,7 @@ select.s-input { cursor: pointer; }
   }
   .mcp-server-error { font-size: 12px; color: #b4453a; word-break: break-word; }
   .mcp-tools, .skill-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .skill-providers { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .mcp-tool {
     font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
     font-size: 11px; color: var(--ink-2); background: var(--panel);

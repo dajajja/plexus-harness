@@ -22,14 +22,69 @@ class SkillRegistry:
 
     def __init__(self) -> None:
         self._skills: Dict[str, Skill] = {}
+        self._priorities: Dict[str, int] = {}
         self._manual_disabled: Set[str] = set()
 
     # ---- 注册 / 查找 ----
-    def register(self, skill: Skill, *, replace: bool = False) -> None:
+    def register(
+        self,
+        skill: Skill,
+        *,
+        replace: bool = False,
+        priority: int | None = None,
+    ) -> None:
         if skill.name in self._skills:
             if not replace:
                 raise ValueError(f"能力已存在: {skill.name}")
+        if priority is not None:
+            skill.priority = priority
+        if skill.name in self._manual_disabled:
+            skill.enabled = False
         self._skills[skill.name] = skill
+        self._priorities[skill.name] = skill.priority
+
+    def upsert(self, skill: Skill, priority: int | None = None) -> str:
+        """按优先级注册同名技能。
+
+        返回 added / replaced / merged / ignored：
+          - 高优先级覆盖低优先级；
+          - 同优先级保留先注册者，只补齐空字段；
+          - 低优先级只补齐高优先级技能的空字段，不覆盖正文。
+        """
+        if priority is not None:
+            skill.priority = priority
+        name = skill.name
+        current = self._skills.get(name)
+        if current is None:
+            if name in self._manual_disabled:
+                skill.enabled = False
+            self._skills[name] = skill
+            self._priorities[name] = skill.priority
+            return "added"
+
+        current_priority = self._priorities.get(name, current.priority)
+        if skill.priority > current_priority:
+            self._merge_missing(skill, current)
+            if name in self._manual_disabled:
+                skill.enabled = False
+            self._skills[name] = skill
+            self._priorities[name] = skill.priority
+            return "replaced"
+
+        self._merge_missing(current, skill)
+        return "merged" if skill.priority == current_priority else "ignored"
+
+    @staticmethod
+    def _merge_missing(target: Skill, source: Skill) -> None:
+        """同名技能合并：只补空字段，不让低优先级来源改写正文。"""
+        if not target.description and source.description:
+            target.description = source.description
+        if not target.instructions and source.instructions:
+            target.instructions = source.instructions
+        if not target.tools and source.tools:
+            target.tools = list(source.tools)
+        if not target.deps and source.deps:
+            target.deps = list(source.deps)
 
     def find(self, name: str) -> Optional[Skill]:
         return self._skills.get(name)
@@ -37,23 +92,36 @@ class SkillRegistry:
     def list(self) -> List[str]:
         return list(self._skills)
 
-    def unregister(self, name: str) -> bool:
-        self._manual_disabled.discard(name)
+    def unregister(self, name: str, *, keep_manual: bool = False) -> bool:
+        if not keep_manual:
+            self._manual_disabled.discard(name)
+        self._priorities.pop(name, None)
         return self._skills.pop(name, None) is not None
 
     def remove_source(self, source: str) -> int:
         """摘除某个来源的全部技能（目录重载时用），返回移除数量。"""
         names = [n for n, s in self._skills.items() if s.source == source]
         for n in names:
-            self.unregister(n)
+            self.unregister(n, keep_manual=True)
         return len(names)
 
-    def replace_source(self, source: str, skills: Iterable[Skill]) -> None:
+    def replace_source(
+        self,
+        source: str,
+        skills: Iterable[Skill],
+        *,
+        priority: int | None = None,
+    ) -> None:
         """整体替换某个来源的技能（目录热重载）。"""
         self.remove_source(source)
         for skill in skills:
             skill.source = source
-            self.register(skill, replace=True)
+            self.upsert(skill, priority if priority is not None else skill.priority)
+
+    def reset(self) -> None:
+        """清空技能表，但保留手动关闭状态（重载目录时用）。"""
+        self._skills.clear()
+        self._priorities.clear()
 
     # ---- 能力门（安全默认关）----
     def enable(self, name: str) -> Skill:
@@ -99,6 +167,7 @@ class SkillRegistry:
                 "tools": list(s.tools),
                 "deps": list(s.deps),
                 "source": s.source,
+                "priority": s.priority,
                 "manual_disabled": s.name in self._manual_disabled,
             }
             for s in (self._skills[n] for n in self._skills)

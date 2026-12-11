@@ -612,6 +612,7 @@ def list_skills():
     return {
         "skills": _RUNTIME.skills.snapshot(),
         "dir": str(_RUNTIME.skills_dir) if _RUNTIME.skills_dir else None,
+        "providers": _RUNTIME.skill_manager.snapshot(),
     }
 
 
@@ -622,6 +623,26 @@ def reload_skills():
         "ok": True,
         "loaded": [s.name for s in loaded],
         "skills": _RUNTIME.skills.snapshot(),
+        "providers": _RUNTIME.skill_manager.snapshot(),
+    }
+
+
+@app.get("/api/skills/{name}")
+def get_skill(name: str):
+    skill = _RUNTIME.skills.find(name)
+    if skill is None:
+        raise HTTPException(status_code=404, detail=f"技能不存在：{name}")
+    return {
+        "skill": {
+            "name": skill.name,
+            "description": skill.description,
+            "instructions": skill.instructions,
+            "tools": list(skill.tools),
+            "deps": list(skill.deps),
+            "enabled": skill.enabled,
+            "source": skill.source,
+            "priority": skill.priority,
+        },
     }
 
 
@@ -867,14 +888,14 @@ async def _run_subagent_once(
     llm = build_llm(model_name)
     model = LangChainModel(llm)
     _RUNTIME.refresh_tool_permissions()
-    tools = _filter_tools_by_perm(
-        builtin_tools(workspace) + _RUNTIME.dynamic_tools(), perm_level
-    )
+    all_tools = builtin_tools(workspace) + _RUNTIME.dynamic_tools()
+    all_tools.append(_RUNTIME.load_skill_tool())
+    tools = _filter_tools_by_perm(all_tools, perm_level)
     system_prompt = render_system_prompt(
         model_name=model_name,
         perm_name=perm_label,
         tool_names=[t.name for t in tools],
-        skill_instructions=_RUNTIME.skill_instructions([t.name for t in tools]),
+        skill_catalog=_RUNTIME.skill_catalog([t.name for t in tools]),
     )
     graph = create_harness(
         model, tools, max_steps=max_steps,
@@ -1118,6 +1139,8 @@ async def run(req: RunRequest):
         model_name=resolved_model, workspace=workspace,
         perm_level=perm_level, perm_label=perm_label,
     ))
+    # 技能消费方：模型先看目录，再用 load_skill 按需加载正文
+    all_tools.append(_RUNTIME.load_skill_tool())
     tools = _filter_tools_by_perm(all_tools, perm_level)
     enabled_skills = _RUNTIME.sync_skills([t.name for t in tools])
     print(f"   工作目录: {workspace}")
@@ -1136,7 +1159,7 @@ async def run(req: RunRequest):
         system_prompt=render_system_prompt(
             model_name=resolved_model, perm_name=perm_label,
             tool_names=[t.name for t in tools],
-            skill_instructions=[s.instructions for s in enabled_skills],
+            skill_catalog=_RUNTIME.skill_consumer.render_catalog(),
         ),
         hitl=_HITL, session_id=session_id,
         context_storage=_CONTEXT_STORAGE,

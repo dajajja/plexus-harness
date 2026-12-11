@@ -88,7 +88,18 @@ plexus-harness/
 - 相关接口：`GET /api/mcp/servers`、`PUT/DELETE /api/mcp/servers/{name}`、
   `POST /api/mcp/servers/{name}/connect|disconnect`、`POST /api/mcp/reload`、`GET /api/mcp/tools`
 
-## 技能目录
+## 技能层（Provider → Registry → Consumer）
+
+技能层按三层拆分：
+
+- **Provider**：发现技能来源。内置技能（`builtin`，优先级 10）、本地目录
+  （`dir`，优先级 50）、远程清单（`remote`，优先级 30，配置 `PLEXUS_SKILLS_URL`）。
+- **Registry**：注册、去重、按优先级合并。同名技能高优先级整体覆盖，低优先级只补空字段；
+  重载时整体重建，因此删掉目录覆盖后会自动回退到内置版本。
+- **Consumer**：向模型展示技能目录（只有 `name` + `description`），并提供 `load_skill`
+  工具按需加载完整指令；能力门未启用的技能无法加载。
+
+### 技能目录
 
 默认扫描 `backend/skills`（可用 `PLEXUS_SKILLS_DIR` 覆盖），支持两种形式：
 
@@ -99,7 +110,8 @@ backend/skills/
 └── review.md
 ```
 
-`SKILL.md` 用 YAML frontmatter 描述元数据，正文会注入系统提示词：
+`SKILL.md` 用 YAML frontmatter 描述元数据；正文不会全量注入系统提示词，
+而是由模型在需要时调用 `load_skill` 加载：
 
 ```markdown
 ---
@@ -115,6 +127,26 @@ enabled: false
 设置页「技能」可查看内置能力包与目录技能、手动启停、重新扫描目录
 （`GET /api/skills`、`POST /api/skills/reload`、`POST /api/skills/{name}/enable|disable`）。
 手动关闭的技能不会被运行时自动重新打开。
+
+### 远程技能清单
+
+设置 `PLEXUS_SKILLS_URL` 后，启动/重载时会拉取 JSON 清单（也接受顶层数组）：
+
+```json
+{
+  "skills": [
+    {
+      "name": "remote_review",
+      "description": "远程代码审查流程",
+      "instructions": "先读 diff，再按清单逐项检查……",
+      "tools": ["read_file"],
+      "deps": []
+    }
+  ]
+}
+```
+
+远程内容只作为提示词文本，不会被执行；单个来源失败只记录错误，不影响其他来源。
 
 ### 验证方式
 
@@ -134,6 +166,7 @@ python tests/check_session_api.py       # 会话 API
 python tests/check_session_coordinator.py  # 会话落盘协调
 python tests/check_session_log.py       # 会话日志
 python tests/check_mcp_skills.py        # MCP 接入 + 技能目录
+python tests/check_skill_layers.py     # 技能三层：Provider / Registry / Consumer
 python tests/check_kernel_wiring.py     # 内核插件 / 调度 / 可观测接线
 ```
 
