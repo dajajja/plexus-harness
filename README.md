@@ -55,7 +55,23 @@ plexus-harness/
 - [x] P0–P7 业务代码已实现（微内核 / 主循环 / 模型 / 工具 / 技能 / 上下文 / 会话 / 沙箱 / 存储 / 委派 / 调度 / 可观测 / 安全）
 - [x] 后端验证脚本全绿（`tests/demo_p2..p7.py`、`tests/check_*.py`）
 - [x] 前端 CLI 与 Web UI 可构建（`frontend/apps/cli`、`frontend/apps/web`）
-- [x] MCP 接入（stdio / SSE / Streamable HTTP）与技能目录热加载已接入主循环
+- [x] MCP 接入（stdio / SSE / Streamable HTTP）、工具桥接、Resources、断线重连与技能目录热加载已接入主循环
+- [x] 访问控制：可选 Bearer Token 鉴权 + CORS 白名单（上线前安全加固）
+
+
+## 访问控制
+
+默认开箱即用（本地开发免鉴权）。要上线时按需配置：
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PLEXUS_AUTH_TOKEN` | 开启 Bearer 鉴权；除 `/api/health` 外所有 `/api` 接口都要求 `Authorization: Bearer <token>` | 空（不启用） |
+| `PLEXUS_CORS_ORIGINS` | 允许的跨域来源，逗号分隔 | `http://localhost:5173`、`http://127.0.0.1:5173`、`http://localhost:8001`、`http://127.0.0.1:8001` |
+
+- 鉴权用纯 ASGI 中间件实现（不是 `BaseHTTPMiddleware`），避免缓冲 SSE 响应导致 `/api/run` 流式输出失效
+- Token 比较走 `hmac.compare_digest`，避免时序侧信道；`OPTIONS` 预检与 `/api/health` 豁免
+- CORS 不再使用 `"*"`，且 `allow_credentials=False`（鉴权走请求头而非 Cookie）
+- 前端在「设置 → 通用设置 → 后端访问令牌」填入同一 token，所有请求会自动带 `Authorization` 头
 
 ## MCP 接入
 
@@ -82,11 +98,41 @@ plexus-harness/
 }
 ```
 
-- `transport`：`stdio` / `sse` / `streamable_http`
+- `transport`：`stdio` / `sse` / `streamable_http`；兼容 `streamable-http`、
+  `http` 以及 Claude Desktop 风格的 `type` 字段
 - `permission`：`read_only` / `workspace_write` / `full_access`，MCP 工具会按当前会话权限过滤（fail-closed）
-- 工具名统一为 `mcp__<server>__<tool>`，连接/断开时动态登记/摘除，无需重启后端
+- 工具名统一为 `mcp__<server>__<tool>`；特殊字符会做确定性规范化并追加原始名哈希，
+  避免 `a-b` / `a_b` 这类名称碰撞。调用时仍使用 MCP server 的原始工具名
+- 工具同步采用原子替换：新一轮发现完整成功后才替换旧工具，失败时保留上一代可用工具
+- 连接断开后由 Supervisor 指数退避重连（2s → 60s）；手动断开、删除配置或禁用 server 后停止重连
+- 工具结果最多保留 64,000 字符；图片、音频和二进制资源只给占位说明，不把 base64 塞进模型上下文
 - 相关接口：`GET /api/mcp/servers`、`PUT/DELETE /api/mcp/servers/{name}`、
   `POST /api/mcp/servers/{name}/connect|disconnect`、`POST /api/mcp/reload`、`GET /api/mcp/tools`
+
+### 安全配置
+
+- HTTP / SSE / Streamable HTTP 的 `url` 只允许 `http://` 或 `https://`，且必须带主机名；
+  不允许在 URL 中内嵌用户名/密码，凭证请放到 `headers`
+- `PLEXUS_MCP_ALLOWED_HOSTS`：可选 host 白名单，逗号分隔，支持 `*.example.com`。
+  未设置时只校验协议和 URL 合法性（兼容本机 MCP）；对外网 server 建议显式配置
+- `PLEXUS_MCP_ALLOWED_COMMANDS`：可选 stdio 命令白名单（按可执行文件 basename 匹配），
+  用于阻止模型/配置启动任意本地进程
+- MCP 配置中的 `env` 只传给对应 stdio 子进程；`headers` 中的 Token 不会进入模型提示词
+
+### MCP Resources
+
+Resources 是独立于 Tools 的能力。连接成功后会自动发现 server 的
+`resources` 和 `resource_templates`；发现失败不会影响工具连接。
+
+- 模型侧工具：`mcp_list_resources(server)` 列出资源与模板，
+  `mcp_read_resource(server, uri)` 读取资源。读取时必须显式指定 server，不能只靠 URI 猜来源
+- 只有存在资源或模板的已连接 server 才会登记这两个工具；全部断开后自动摘除
+- 文本资源带 URI / MIME 头；二进制资源只返回大小占位；单次读取最多 64,000 字符
+- API：`GET /api/mcp/servers/{name}/resources` 列出资源，
+  `POST /api/mcp/servers/{name}/resources/read` 读取指定 `uri`
+- 设置页「MCP 服务」卡片会显示资源数量，连接后可展开资源列表并预览内容
+
+MCP Prompts 暂未实现；当前版本按设计优先完成 Tools、Resources、权限、超时和重连。
 
 ## 技能层（Provider → Registry → Consumer）
 
@@ -166,6 +212,7 @@ python tests/check_session_api.py       # 会话 API
 python tests/check_session_coordinator.py  # 会话落盘协调
 python tests/check_session_log.py       # 会话日志
 python tests/check_mcp_skills.py        # MCP 接入 + 技能目录
+python tests/check_mcp_resources.py     # MCP 名称规范化 / 安全校验 / Resources
 python tests/check_skill_layers.py     # 技能三层：Provider / Registry / Consumer
 python tests/check_kernel_wiring.py     # 内核插件 / 调度 / 可观测接线
 ```

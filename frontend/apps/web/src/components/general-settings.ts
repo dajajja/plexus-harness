@@ -9,6 +9,7 @@ import { PERMS, type Settings } from '../types';
 
 export interface GeneralSettingsValues {
   apiBase: string;
+  apiToken: string;
   defaultPerm: string;
   theme: 'light' | 'dark';
 }
@@ -31,6 +32,10 @@ export function renderGeneralSettings(settings: Settings): GeneralSettingsHandle
       <input class="s-input" data-k="apiBase" placeholder="http://localhost:8001" />
     </label>
     <label class="s-field">
+      <span>后端访问令牌</span>
+      <input class="s-input" type="password" data-k="apiToken" placeholder="后端未开启鉴权时留空" autocomplete="off" />
+    </label>
+    <label class="s-field">
       <span>默认权限</span>
       <select class="s-input" data-k="defaultPerm">
         ${PERMS.map((p) => `<option${p === settings.defaultPerm ? ' selected' : ''}>${p}</option>`).join('')}
@@ -43,13 +48,15 @@ export function renderGeneralSettings(settings: Settings): GeneralSettingsHandle
         <button type="button" data-theme="dark" class="${settings.theme === 'dark' ? 'on' : ''}">深色</button>
       </div>
     </div>
-    <div class="s-hint">后端地址用于连接 Plexus 服务；默认权限会在新会话里作为初始权限。</div>
+    <div class="s-hint">后端地址用于连接 Plexus 服务；默认权限会在新会话里作为初始权限。后端访问令牌对应服务端的 PLEXUS_AUTH_TOKEN，开启鉴权后必填。</div>
   `;
 
   const apiBaseInput = form.querySelector<HTMLInputElement>('[data-k="apiBase"]')!;
+  const apiTokenInput = form.querySelector<HTMLInputElement>('[data-k="apiToken"]')!;
   const permSelect = form.querySelector<HTMLSelectElement>('[data-k="defaultPerm"]')!;
   const themeButtons = form.querySelectorAll<HTMLButtonElement>('.theme-switch button');
   apiBaseInput.value = settings.apiBase;
+  apiTokenInput.value = settings.apiToken ?? '';
 
   let theme: 'light' | 'dark' = settings.theme;
   themeButtons.forEach((btn) => {
@@ -65,6 +72,7 @@ export function renderGeneralSettings(settings: Settings): GeneralSettingsHandle
     el: form,
     values: () => ({
       apiBase: apiBaseInput.value.trim() || settings.apiBase,
+      apiToken: apiTokenInput.value.trim(),
       defaultPerm: permSelect.value,
       theme,
     }),

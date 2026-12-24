@@ -22,6 +22,9 @@ import {
   renameSession,
   resetHealth,
   runBuild,
+  isAuthRequired,
+  setAuthToken,
+  withAuth,
 } from './api';
 import {
   DEFAULT_SETTINGS,
@@ -70,6 +73,8 @@ function saveUiState(ui: UiState): void {
 export function createApp(root: HTMLElement): void {
   // ---------- 状态 ----------
   let settings: Settings = loadSettings();
+  // 先把 token 灌进 api 层，后续所有请求自动带 Authorization
+  setAuthToken(settings.apiToken);
   let model = settings.defaultModel;
   // 当前权限级别：由 composer 的权限下拉控制，随每次请求发给后端真实生效
   let perm = settings.defaultPerm;
@@ -304,7 +309,7 @@ export function createApp(root: HTMLElement): void {
           try {
             const fd = new FormData();
             fd.append('file', f);
-            const res = await fetch(`${settings.apiBase}/api/upload`, { method: 'POST', body: fd });
+            const res = await fetch(`${settings.apiBase}/api/upload`, withAuth({ method: 'POST', body: fd }));
             if (!res.ok) throw new Error(`后端返回 ${res.status}`);
             const data = await res.json() as {
               path: string; name: string; size: number; kind?: Attachment['kind'];
@@ -809,6 +814,8 @@ export function createApp(root: HTMLElement): void {
           onSave: async (s) => {
             settings = s;
             saveSettings(s);
+            // token 改了要立刻生效，否则后续请求还是旧凭据
+            setAuthToken(s.apiToken);
             pet.setConfig(s.pet ?? { enabled: true, size: 120 });
             applyTheme(s.theme);
             perm = s.defaultPerm;

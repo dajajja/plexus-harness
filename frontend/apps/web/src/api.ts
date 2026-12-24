@@ -16,6 +16,29 @@ import type { ApprovalItem, Attachment, RunEvent, Settings } from './types';
 let cachedHealth: boolean | null = null;
 /** 后端是不是旧版本（旧版没有会话日志接口，耗时会算成 0） */
 let cachedStale: boolean | null = null;
+/** 后端是否要求鉴权（来自 /api/health 的 auth_required） */
+let cachedAuthRequired: boolean | null = null;
+
+/** 当前后端鉴权 token（由 setAuthToken 同步，避免每个接口都传一遍 settings） */
+let authToken = '';
+
+/** 设置/清除后端鉴权 token；app 启动与保存设置时调用 */
+export function setAuthToken(token?: string): void {
+  authToken = (token || '').trim();
+}
+
+/** 后端要求鉴权时给请求补上 Authorization 头；没配 token 就原样返回。 */
+export function withAuth(init: RequestInit = {}): RequestInit {
+  if (!authToken) return init;
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${authToken}`);
+  return { ...init, headers };
+}
+
+/** 后端是否要求鉴权（探测过一次后缓存） */
+export function isAuthRequired(): boolean {
+  return cachedAuthRequired === true;
+}
 
 /** 探测后端是否在线（带缓存）。顺带识别旧版本：健康检查里没有 sessions 字段就是旧的。 */
 export async function isBackendUp(settings: Settings): Promise<boolean> {
@@ -27,12 +50,15 @@ export async function isBackendUp(settings: Settings): Promise<boolean> {
     clearTimeout(timer);
     cachedHealth = res.ok;
     if (res.ok) {
-      const body = (await res.json().catch(() => null)) as { sessions?: unknown } | null;
+      const body = (await res.json().catch(() => null)) as
+        { sessions?: unknown; auth_required?: unknown } | null;
       cachedStale = body !== null && body.sessions === undefined;
+      cachedAuthRequired = body?.auth_required === true;
     }
   } catch {
     cachedHealth = false;
     cachedStale = null;
+    cachedAuthRequired = null;
   }
   return cachedHealth;
 }
@@ -45,6 +71,7 @@ export function isBackendStale(): boolean {
 export function resetHealth(): void {
   cachedHealth = null;
   cachedStale = null;
+  cachedAuthRequired = null;
 }
 
 /**
@@ -81,7 +108,7 @@ export async function* runBuild(
 export async function fetchModels(
   settings: Settings,
 ): Promise<{ models: string[]; default: string }> {
-  const res = await fetch(`${settings.apiBase}/api/models`);
+  const res = await fetch(`${settings.apiBase}/api/models`, withAuth());
   if (!res.ok) throw new Error(`后端返回 ${res.status}`);
   const body = (await res.json()) as { models?: string[]; default?: string };
   return { models: body.models ?? [], default: body.default ?? '' };
@@ -101,7 +128,7 @@ export interface ModelConfig {
 }
 
 export async function fetchModelConfig(settings: Settings): Promise<ModelConfig> {
-  const res = await fetch(`${settings.apiBase}/api/model-config`);
+  const res = await fetch(`${settings.apiBase}/api/model-config`, withAuth());
   if (!res.ok) throw new Error(`后端返回 ${res.status}`);
   return (await res.json()) as ModelConfig;
 }
@@ -120,11 +147,11 @@ export async function saveModelConfig(
     anthropic_models?: string[];
   },
 ): Promise<void> {
-  const res = await fetch(`${settings.apiBase}/api/model-config`, {
+  const res = await fetch(`${settings.apiBase}/api/model-config`, withAuth({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cfg),
-  });
+  }));
   if (!res.ok) throw new Error(`后端返回 ${res.status}`);
 }
 
@@ -140,11 +167,11 @@ export async function probeRemoteModels(
     anthropic_api_key?: string;
   },
 ): Promise<{ models: string[]; source: string }> {
-  const res = await fetch(`${settings.apiBase}/api/model-config/probe-models`, {
+  const res = await fetch(`${settings.apiBase}/api/model-config/probe-models`, withAuth({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(cfg),
-  });
+  }));
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     throw new Error(detail || `后端返回 ${res.status}`);
@@ -204,7 +231,7 @@ async function* runRemote(
   cwd?: string,
   attachments?: Attachment[],
 ): AsyncGenerator<RunEvent> {
-  const res = await fetch(`${base}/api/run`, {
+  const res = await fetch(`${base}/api/run`, withAuth({
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -214,7 +241,7 @@ async function* runRemote(
       attachments: attachments?.length ? attachments : null,
     }),
     ...(signal ? { signal } : {}),   // 点"停止"直接中断请求，不用等下一个 token
-  });
+  }));
   if (!res.ok || !res.body) {
     throw new Error(`后端返回 ${res.status}`);
   }
@@ -264,7 +291,7 @@ export interface SessionSnapshot {
 }
 
 async function reqJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const res = await fetch(url, withAuth(init));
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     throw new Error(`后端返回 ${res.status}${detail ? `：${detail.slice(0, 160)}` : ''}`);
@@ -358,6 +385,29 @@ export interface MCPToolInfo {
   input_schema?: Record<string, unknown>;
 }
 
+export interface MCPResourceInfo {
+  uri: string;
+  name: string;
+  description?: string;
+  mime_type?: string | null;
+  size?: number | null;
+}
+
+export interface MCPResourceTemplateInfo {
+  uri_template: string;
+  name: string;
+  description?: string;
+  mime_type?: string | null;
+}
+
+export interface MCPResourcesPayload {
+  server: string;
+  supported: boolean;
+  error?: string;
+  resources: MCPResourceInfo[];
+  templates: MCPResourceTemplateInfo[];
+}
+
 export interface MCPServerInfo {
   name: string;
   transport: MCPTransport;
@@ -374,6 +424,10 @@ export interface MCPServerInfo {
   headers?: Record<string, string>;
   timeout?: number;
   tools?: MCPToolInfo[];
+  resources_supported?: boolean;
+  resources_error?: string;
+  resources?: MCPResourceInfo[];
+  resource_templates?: MCPResourceTemplateInfo[];
 }
 
 export interface MCPSummary {
@@ -381,6 +435,7 @@ export interface MCPSummary {
   servers: MCPServerInfo[];
   connected: number;
   tool_count: number;
+  resource_count?: number;
 }
 
 export interface MCPServerInput {
@@ -438,6 +493,27 @@ export async function disconnectMCPServer(
 
 export async function reloadMCP(settings: Settings): Promise<MCPSummary> {
   return reqJson<MCPSummary>(`${settings.apiBase}/api/mcp/reload`, { method: 'POST' });
+}
+
+export async function fetchMCPResources(
+  settings: Settings,
+  name: string,
+): Promise<MCPResourcesPayload> {
+  return reqJson<MCPResourcesPayload>(
+    `${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}/resources`,
+  );
+}
+
+export async function readMCPResource(
+  settings: Settings,
+  name: string,
+  uri: string,
+): Promise<{ server: string; uri: string; content: string }> {
+  return reqJson(`${settings.apiBase}/api/mcp/servers/${encodeURIComponent(name)}/resources/read`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uri }),
+  });
 }
 
 // --------------------------------------------------------------------------- //

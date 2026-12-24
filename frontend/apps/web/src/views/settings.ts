@@ -235,6 +235,7 @@ export function renderSettings(s: Settings, h: SettingsHandlers): HTMLElement {
         await h.onSave({
           ...s,
           apiBase: values.apiBase,
+          apiToken: values.apiToken,
           defaultPerm: values.defaultPerm,
           theme: values.theme,
         });

@@ -85,6 +85,7 @@ export interface RunRecord {
 /** 应用设置（localStorage 持久化） */
 export interface Settings {
   apiBase: string;       // FastAPI 后端地址
+  apiToken?: string;     // 后端鉴权 token（后端配了 PLEXUS_AUTH_TOKEN 时必填）
   defaultModel: string;
   defaultPerm: string;   // Read Only / Workspace Write / Full access
   theme: 'light' | 'dark';

@@ -6,8 +6,10 @@
  *  - openNewSessionDialog：新建会话的便捷包装（老调用点仍可用）
  *
  * 约定：回车确认、Esc / 点遮罩 / 点取消 = 放弃；两个弹窗都返回 close()。
- * 零依赖、纯 DOM。
+ * 零依赖、纯 DOM（唯一例外是借用 api.ts 的鉴权头）。
  */
+
+import { withAuth } from '../api';
 
 export interface NameDialogOptions {
   /** 弹窗标题，如「新建会话」「重命名会话」 */
@@ -121,7 +123,7 @@ export function openNameDialog(options: NameDialogOptions): () => void {
         try {
           const base = 'http://localhost:8001';
           const url = `${base}/api/browse-dir` + (path ? `?path=${encodeURIComponent(path)}` : '');
-          const r = await fetch(url);
+          const r = await fetch(url, withAuth());
           const data = await r.json();
           let html = `<div class="dp-current">📁 ${data.current}</div>`;
           if (data.drives?.length) {

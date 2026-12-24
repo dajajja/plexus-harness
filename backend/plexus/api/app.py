@@ -30,6 +30,7 @@ api/app.py —— Plexus Harness HTTP / SSE 接口层
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
 import sys
@@ -302,6 +303,7 @@ async def lifespan(_app: "FastAPI"):
     print(f"   模型: {mode} / {os.getenv('PLEXUS_MODEL', '?')}")
     print(f"   Ollama: {os.getenv('OLLAMA_BASE_URL', '(未配置)')}")
     print(f"   API Key: {'✅' if _has_api_key() else '❌'}")
+    print(f"   鉴权: {'✅ Bearer token' if _AUTH_TOKEN else '❌ 未启用（PLEXUS_AUTH_TOKEN 为空）'}")
     print(f"   SYSTEM_PROMPT 字数: {len(SYSTEM_PROMPT)}")
     print(f"   工具: {[t.name for t in tools]}")
     print(f"   Workspace: {workspace}")
@@ -340,12 +342,87 @@ class ApprovalDecisionRequest(BaseModel):
 # --------------------------------------------------------------------------- #
 app = FastAPI(title="Plexus Harness", lifespan=lifespan)
 
-# 前端 dev server 在 localhost:5173，需要跨域
+
+# --------------------------------------------------------------------------- #
+# 鉴权：可选的 Bearer token（PLEXUS_AUTH_TOKEN）
+#   不配该环境变量时保持现状（本地开发免鉴权，向后兼容）；
+#   配上以后，除 /api/health 外的所有 /api 接口都要求
+#     Authorization: Bearer <token>
+#   用 hmac.compare_digest 比较，避免逐字节比较带来的时序侧信道。
+#   用纯 ASGI 中间件而不是 BaseHTTPMiddleware：后者会缓冲响应体，
+#   把 /api/run 的 SSE 流变成"攒完再发"，实时性直接废掉。
+# --------------------------------------------------------------------------- #
+class BearerAuthMiddleware:
+    def __init__(self, app_: Any, token: str, exempt: tuple = ("/api/health",)) -> None:
+        self._app = app_
+        self._token = token
+        self._exempt = exempt
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+        # 预检请求不带 Authorization，必须放行，否则浏览器连 CORS 都过不了
+        if scope.get("method") == "OPTIONS":
+            await self._app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if not path.startswith("/api") or path in self._exempt:
+            await self._app(scope, receive, send)
+            return
+
+        header = ""
+        for key, value in scope.get("headers") or []:
+            if key == b"authorization":
+                header = value.decode("latin-1")
+                break
+        token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if token and hmac.compare_digest(token, self._token):
+            await self._app(scope, receive, send)
+            return
+
+        body = json.dumps(
+            {"detail": "未授权：请携带 Authorization: Bearer <token>"},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json; charset=utf-8"),
+                (b"content-length", str(len(body)).encode("latin-1")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+_AUTH_TOKEN = (os.getenv("PLEXUS_AUTH_TOKEN") or "").strip()
+if _AUTH_TOKEN:
+    # 先于 CORS 注册：中间件后加者在外层，CORS 才会包住 401 响应
+    app.add_middleware(BearerAuthMiddleware, token=_AUTH_TOKEN)
+
+# CORS：默认只放行本地开发地址（前端 dev server 5173 与后端 8001）。
+# 上线时用 PLEXUS_CORS_ORIGINS 显式列出域名，逗号分隔；不再用 "*"。
+# 注意：开了鉴权（PLEXUS_AUTH_TOKEN）后仍要收窄 CORS —— 否则任意网站
+# 都能带着用户浏览器里的凭据去调你的接口。
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:8001",
+    "http://127.0.0.1:8001",
+]
+_cors_origins = [
+    o.strip()
+    for o in (os.getenv("PLEXUS_CORS_ORIGINS") or "").split(",")
+    if o.strip()
+] or _DEFAULT_CORS_ORIGINS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_cors_origins,
+    allow_methods=["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    # 鉴权走 Authorization 头（不是 Cookie），所以不需要带凭据跨域
+    allow_credentials=False,
 )
 
 
@@ -583,6 +660,8 @@ def health():
         "status": "ok" if _has_api_key() else "no_key",
         "model": os.getenv("PLEXUS_MODEL", "deepseek-chat"),
         "has_api_key": _has_api_key(),
+        # 前端据此决定是否必须带 token：本接口豁免鉴权，可匿名探测
+        "auth_required": bool(_AUTH_TOKEN),
         "sessions": {
             "dir": str(_SESSIONS.root),
             "cache": {"hits": _SESSIONS.cache_hits, "misses": _SESSIONS.cache_misses},
