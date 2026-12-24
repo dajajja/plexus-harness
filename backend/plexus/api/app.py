@@ -127,6 +127,62 @@ _CONTEXT_STORAGE = FileStorage(os.getenv("PLEXUS_CONTEXT_DIR") or _DEFAULT_CONTE
 from plexus.storage.memory import build_checkpointer
 _CHECKPOINTER = build_checkpointer()
 
+
+# --------------------------------------------------------------------------- #
+# 会话级并发锁
+#   同一 thread_id 同时跑两个 /api/run 会抢同一个 LangGraph checkpoint：
+#   A 的 checkpoint 被 B 覆盖、日志里两条 user 事件交错、工具调用配对错乱。
+#   这里按会话分桶加锁：同会话串行、不同会话并行；拿不到锁立即返回 session_busy，
+#   而不是让用户在 SSE 上干等（前端可据此提示"该会话正在运行"）。
+# --------------------------------------------------------------------------- #
+class SessionRunLocks:
+    """按 session_id 分桶的 asyncio 锁池。"""
+
+    def __init__(self) -> None:
+        self._locks: Dict[str, asyncio.Lock] = {}
+        self._guard = asyncio.Lock()
+
+    async def acquire(self, session_id: str) -> Optional[asyncio.Lock]:
+        """非阻塞尝试获取会话锁；成功返回锁对象（释放时用），已在运行则返回 None。"""
+        async with self._guard:
+            lock = self._locks.get(session_id)
+            if lock is None:
+                lock = self._locks[session_id] = asyncio.Lock()
+        if lock.locked():
+            return None
+        await lock.acquire()
+        return lock
+
+    def release(self, session_id: str, lock: asyncio.Lock) -> None:
+        """释放会话锁；空闲时顺手清掉桶，避免会话多了以后无限堆积。"""
+        if lock.locked():
+            lock.release()
+        if not lock.locked() and self._locks.get(session_id) is lock:
+            self._locks.pop(session_id, None)
+
+
+_RUN_LOCKS = SessionRunLocks()
+
+
+class LockedStreamingResponse(StreamingResponse):
+    """SSE 流响应：流结束/异常/客户端在首个事件前断开，都保证释放会话锁。
+
+    生成器里的 finally 只在迭代开始后才执行；客户端连上就断（一个事件都没消费）
+    时生成器根本没启动，靠这层 __call__ 的 finally 兜底，避免会话被永久锁死。
+    release 是幂等的，和生成器里的释放重复调用没有副作用。
+    """
+
+    def __init__(self, content, *, session_id: str, run_lock: asyncio.Lock, **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._lock_session_id = session_id
+        self._run_lock = run_lock
+
+    async def __call__(self, scope, receive, send) -> None:  # type: ignore[override]
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            _RUN_LOCKS.release(self._lock_session_id, self._run_lock)
+
 # 全局审批队列：/api/run 里挂到图上，前端通过 /api/approvals/{id} 给出决定。
 # 落盘到 backend/data/approvals.json：审批历史可审计；服务重启时上一进程遗留的
 # pending 会被标记为 interrupted（那一轮运行已经随进程结束，不会再有僵尸审批）。
@@ -138,6 +194,7 @@ _HITL = HITLManager(os.getenv("PLEXUS_APPROVALS_PATH") or _DEFAULT_APPROVALS_PAT
 #   这些模块此前是独立实现，这里统一接进服务生命周期与 /api/run 主循环。
 # --------------------------------------------------------------------------- #
 from plexus.runtime import build_runtime  # noqa: E402
+from plexus.mcp import MCPConnectionError  # noqa: E402
 
 _DEFAULT_AGENT_LOG = Path(__file__).resolve().parents[2] / "data" / "agent_events.jsonl"
 _DEFAULT_KERNEL_CONFIG = Path(__file__).resolve().parents[2] / "data" / "kernel_config.json"
@@ -682,6 +739,10 @@ class MCPServerRequest(BaseModel):
     timeout: float = 60.0
 
 
+class MCPResourceReadRequest(BaseModel):
+    uri: str
+
+
 @app.get("/api/mcp/servers")
 def list_mcp_servers():
     return _RUNTIME.mcp.summary()
@@ -737,6 +798,30 @@ def list_mcp_tools():
     return {"tools": _RUNTIME.tools.snapshot(), "servers": _RUNTIME.mcp.snapshot()}
 
 
+@app.get("/api/mcp/servers/{name}/resources")
+def list_mcp_server_resources(name: str):
+    try:
+        return _RUNTIME.mcp.resources.snapshot(name)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MCPConnectionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/api/mcp/servers/{name}/resources/read")
+async def read_mcp_server_resource(name: str, req: MCPResourceReadRequest):
+    uri = (req.uri or "").strip()
+    if not uri:
+        raise HTTPException(status_code=400, detail="uri 不能为空")
+    try:
+        content = await _RUNTIME.mcp.resources.read_resource(name, uri)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except MCPConnectionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"server": name, "uri": uri, "content": content}
+
+
 @app.get("/api/models")
 def list_models():
     """列出前端可选的真实模型。
@@ -772,6 +857,18 @@ def get_session(session_id: str):
     try:
         _COORDINATOR.flush(session_id)      # 读之前先把待写事件落盘，读到的才是最新
         return _SESSIONS.load(session_id)
+    except SessionNotFound:
+        raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}") from None
+    except SessionLogCorruption as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/sessions/{session_id}/turns")
+def get_session_turns(session_id: str):
+    """把会话投影成 turn 列表（显式建模：状态/步数/工具调用次数/耗时/用量）。"""
+    try:
+        _COORDINATOR.flush(session_id)
+        return {"turns": _SESSIONS.turns(session_id)}
     except SessionNotFound:
         raise HTTPException(status_code=404, detail=f"会话不存在：{session_id}") from None
     except SessionLogCorruption as exc:
@@ -896,6 +993,7 @@ async def _run_subagent_once(
         perm_name=perm_label,
         tool_names=[t.name for t in tools],
         skill_catalog=_RUNTIME.skill_catalog([t.name for t in tools]),
+        cwd=workspace,
     )
     graph = create_harness(
         model, tools, max_steps=max_steps,
@@ -1105,74 +1203,97 @@ async def run(req: RunRequest):
     # 前端下拉框选的模型优先；没传（旧版前端）时用 .env 的 PLEXUS_MODEL
     resolved_model = (req.model or "").strip() or os.getenv("PLEXUS_MODEL", "deepseek-chat")
     session_id = req.thread_id or "default"
-    llm = build_llm(resolved_model)
 
-    # 关键：挂上真实工具，让模型能读写文件、跑命令
-    from plexus.tools.builtin import builtin_tools
-    from plexus.context import make_recall_tool
-    from plexus.harness.graph import create_harness, HarnessLoop
-    from plexus.model.provider import LangChainModel
+    # 会话级并发锁：同一会话同时只能有一个 /api/run 在跑。
+    # 拿不到锁说明该会话已有一轮在运行，立刻返回 session_busy 事件，
+    # 避免两个请求抢同一 checkpoint 互相覆盖。
+    run_lock = await _RUN_LOCKS.acquire(session_id)
+    if run_lock is None:
+        async def busy():
+            yield _sse({
+                "kind": "error",
+                "text": f"该会话正在运行中（{session_id}），请等当前这一轮结束再发送。",
+                "step": 0,
+                "code": "session_busy",
+            })
+        return StreamingResponse(busy(), media_type="text/event-stream")
 
-    model = LangChainModel(llm)   # 包一层：把 BaseChatModel 适配成 ModelProvider
-    # 工作目录：优先用会话选的 cwd，否则用 .env 里的 PLEXUS_WORKSPACE
-    workspace = (req.cwd or "").strip() or os.getenv("PLEXUS_WORKSPACE", ".")
-    # 附件：只接受允许根目录内、真实存在的文件；图片/文本在调模型前按需展开
-    from plexus.model.attachments import validate_attachments
-    attachments = validate_attachments(req.attachments, workspace)
-    if attachments:
-        print(f"   附件: {[a['name'] for a in attachments]}")
-    # 前端权限下拉真实生效：超出级别的工具直接不绑定，模型想调也调不了
-    from plexus.security.permissions import (
-        permission_label,
-        permission_level_from_label,
-    )
-
-    perm_level = permission_level_from_label(req.perm)
-    perm_label = permission_label(perm_level)
-    all_tools = builtin_tools(workspace)
-    # MCP / 插件动态工具：连接中的 server 工具一起参与本轮
-    _RUNTIME.refresh_tool_permissions()
-    all_tools.extend(_RUNTIME.dynamic_tools())
-    all_tools.append(make_recall_tool(_CONTEXT_STORAGE, session_id))
-    # 子 Agent 委派：登记为 FULL_ACCESS 工具，低权限下会被过滤掉
-    all_tools.append(_make_delegate_tool(
-        model_name=resolved_model, workspace=workspace,
-        perm_level=perm_level, perm_label=perm_label,
-    ))
-    # 技能消费方：模型先看目录，再用 load_skill 按需加载正文
-    all_tools.append(_RUNTIME.load_skill_tool())
-    tools = _filter_tools_by_perm(all_tools, perm_level)
-    enabled_skills = _RUNTIME.sync_skills([t.name for t in tools])
-    print(f"   工作目录: {workspace}")
-    print(f"   权限: {perm_label} | 工具: {[t.name for t in tools]}")
-    print(f"   能力包: {[s.name for s in enabled_skills]}")
-    # 加内存 checkpointer：同一会话有多轮对话记忆
-    checkpointer = _CHECKPOINTER
-    # 单轮步数上限只是"防失控"的保险丝，不是正常工作限制（DSH 本身没有这个上限，
-    # 它的循环只在模型不再调用工具、或用户点停止时结束）。默认给得足够大，
-    # 真被触发时会明确告诉前端为什么停。
-    max_steps = int(os.getenv("PLEXUS_MAX_STEPS", "200"))
-    # 把实际使用的模型名写进系统提示词：小模型对"我是谁"的回答只看这段，不看权重
-    from plexus.harness.prompt import render_system_prompt
-    graph = create_harness(
-        model, tools, max_steps=max_steps, checkpointer=checkpointer,
-        system_prompt=render_system_prompt(
-            model_name=resolved_model, perm_name=perm_label,
-            tool_names=[t.name for t in tools],
-            skill_catalog=_RUNTIME.skill_consumer.render_catalog(),
-        ),
-        hitl=_HITL, session_id=session_id,
-        context_storage=_CONTEXT_STORAGE,
-    )
-    # 模型流式 token 队列：节点执行期间 token 持续入队，HarnessLoop 边等图状态边推 SSE。
-    # PLEXUS_STREAM=0 时 LangChainModel.chat 会忽略 token_sink，退回非流式。
-    token_queue: asyncio.Queue = asyncio.Queue()
-    model.token_sink = token_queue.put
-    loop = HarnessLoop(graph, max_steps=max_steps, token_queue=token_queue)
-
-    # 会话日志：没有就建（懒物化）；有日志但没有 checkpoint 时，用日志回灌历史。
-    history: List[Any] = []
+    # 会话准备（建工具 / 建图 / 写 user 事件）全部在持锁区间内完成：
+    # 任何异常都要先释放锁再抛出，否则这个会话会永远卡在"忙"上。
     try:
+        llm = build_llm(resolved_model)
+
+        # 关键：挂上真实工具，让模型能读写文件、跑命令
+        from plexus.tools.builtin import builtin_tools
+        from plexus.context import make_recall_tool
+        from plexus.harness.graph import create_harness, HarnessLoop
+        from plexus.model.provider import LangChainModel
+
+        model = LangChainModel(llm)   # 包一层：把 BaseChatModel 适配成 ModelProvider
+        # 工作目录：优先用会话选的 cwd，否则用 .env 里的 PLEXUS_WORKSPACE
+        workspace = (req.cwd or "").strip() or os.getenv("PLEXUS_WORKSPACE", ".")
+        # 附件：只接受允许根目录内、真实存在的文件；图片/文本在调模型前按需展开
+        from plexus.model.attachments import validate_attachments
+        attachments = validate_attachments(req.attachments, workspace)
+        if attachments:
+            print(f"   附件: {[a['name'] for a in attachments]}")
+        # 前端权限下拉真实生效：超出级别的工具直接不绑定，模型想调也调不了
+        from plexus.security.permissions import (
+            permission_label,
+            permission_level_from_label,
+        )
+
+        perm_level = permission_level_from_label(req.perm)
+        perm_label = permission_label(perm_level)
+        all_tools = builtin_tools(workspace)
+        # MCP / 插件动态工具：连接中的 server 工具一起参与本轮
+        _RUNTIME.refresh_tool_permissions()
+        all_tools.extend(_RUNTIME.dynamic_tools())
+        all_tools.append(make_recall_tool(_CONTEXT_STORAGE, session_id))
+        # 子 Agent 委派：登记为 FULL_ACCESS 工具，低权限下会被过滤掉
+        all_tools.append(_make_delegate_tool(
+            model_name=resolved_model, workspace=workspace,
+            perm_level=perm_level, perm_label=perm_label,
+        ))
+        # 技能消费方：模型先看目录，再用 load_skill 按需加载正文
+        all_tools.append(_RUNTIME.load_skill_tool())
+        tools = _filter_tools_by_perm(all_tools, perm_level)
+        enabled_skills = _RUNTIME.sync_skills([t.name for t in tools])
+        print(f"   工作目录: {workspace}")
+        print(f"   权限: {perm_label} | 工具: {[t.name for t in tools]}")
+        print(f"   能力包: {[s.name for s in enabled_skills]}")
+        # 加内存 checkpointer：同一会话有多轮对话记忆
+        checkpointer = _CHECKPOINTER
+        # 单轮步数上限只是"防失控"的保险丝，不是正常工作限制（DSH 本身没有这个上限，
+        # 它的循环只在模型不再调用工具、或用户点停止时结束）。默认给得足够大，
+        # 真被触发时会明确告诉前端为什么停。
+        max_steps = int(os.getenv("PLEXUS_MAX_STEPS", "200"))
+        # 把实际使用的模型名写进系统提示词：小模型对"我是谁"的回答只看这段，不看权重
+        from plexus.harness.prompt import render_system_prompt
+        from plexus.tools.executor import ToolExecutor
+        graph = create_harness(
+            model, tools, max_steps=max_steps, checkpointer=checkpointer,
+            system_prompt=render_system_prompt(
+                model_name=resolved_model, perm_name=perm_label,
+                tool_names=[t.name for t in tools],
+                skill_catalog=_RUNTIME.skill_consumer.render_catalog(),
+                cwd=workspace,
+            ),
+            hitl=_HITL, session_id=session_id,
+            context_storage=_CONTEXT_STORAGE,
+            # 工具执行水线：每次调用把耗时/重试/超时落到结构化事件日志，便于排障与计费分析
+            tool_executor=ToolExecutor(
+                on_metric=lambda m: _RUNTIME.agent_log.log("tool_metric", m),
+            ),
+        )
+        # 模型流式 token 队列：节点执行期间 token 持续入队，HarnessLoop 边等图状态边推 SSE。
+        # PLEXUS_STREAM=0 时 LangChainModel.chat 会忽略 token_sink，退回非流式。
+        token_queue: asyncio.Queue = asyncio.Queue()
+        model.token_sink = token_queue.put
+        loop = HarnessLoop(graph, max_steps=max_steps, token_queue=token_queue)
+
+        # 会话日志：没有就建（懒物化）；有日志但没有 checkpoint 时，用日志回灌历史。
+        history: List[Any] = []
         if not _SESSIONS.exists(session_id):
             _SESSIONS.create(req.input[:24].strip() or "未命名会话",
                              cwd=workspace, session_id=session_id)
@@ -1198,7 +1319,13 @@ async def run(req: RunRequest):
             yield _sse({"kind": "error",
                         "text": f"这个会话的日志已损坏，无法继续追加：{exc}。请在左侧新建一个会话。",
                         "step": 0})
-        return StreamingResponse(corrupt(), media_type="text/event-stream")
+        return LockedStreamingResponse(
+            corrupt(), session_id=session_id, run_lock=run_lock,
+            media_type="text/event-stream")
+    except Exception:
+        # 建工具/建图等准备阶段出错：先释放锁再抛出，交给 FastAPI 返回 500
+        _RUN_LOCKS.release(session_id, run_lock)
+        raise
 
     async def event_stream():
         # 事件既推前端，也交给写协调器落盘：由固定窗口（默认 200ms）批量写，
@@ -1417,7 +1544,13 @@ async def run(req: RunRequest):
             except Exception:  # noqa: BLE001
                 pass
 
-    return StreamingResponse(event_stream(), media_type="text/event-stream")
+            # 会话锁释放放在最后：trace 落盘、日志收尾都做完，这一轮才算真正结束。
+            # 客户端断开也走这里，保证不会把会话永久锁死。
+            _RUN_LOCKS.release(session_id, run_lock)
+
+    return LockedStreamingResponse(
+        event_stream(), session_id=session_id, run_lock=run_lock,
+        media_type="text/event-stream")
 
 
 if __name__ == "__main__":
