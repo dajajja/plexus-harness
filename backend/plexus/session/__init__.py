@@ -5,6 +5,8 @@ from .checkpointer import make_checkpointer, memory_saver, sqlite_saver
 from .log_store import SessionLogCorruption, SessionLogStore
 from .session import Session
 from .store import SessionStore
+from .turn import Turn, project_turns
 
 __all__ = ["Session", "SessionStore", "SessionLogStore", "SessionLogCorruption",
-           "make_checkpointer", "memory_saver", "sqlite_saver"]
+           "make_checkpointer", "memory_saver", "sqlite_saver",
+           "Turn", "project_turns"]

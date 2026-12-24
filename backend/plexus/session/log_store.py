@@ -428,6 +428,16 @@ class SessionLogStore:
         path = self._log_path(session_id)
         path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
 
+    def turns(self, session_id: str) -> List[Dict[str, Any]]:
+        """把会话日志投影成 turn 列表（显式建模，供前端/API 查询）。
+
+        turn 不单独存储，永远从日志派生：日志是唯一真相，投影可随时重建。
+        """
+        from .turn import project_turns
+
+        snapshot = self.load(session_id)
+        return [t.to_dict() for t in project_turns(snapshot["events"])]
+
     def load(self, session_id: str, *, repair: bool = True) -> Dict[str, Any]:
         """加载会话：头 + 平衡过的事件日志。
 
