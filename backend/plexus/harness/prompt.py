@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import List
 
+from plexus.harness.instructions import render_instructions_section
+
 
 @dataclass(frozen=True)
 class PromptSection:
@@ -76,10 +78,20 @@ def render_system_prompt(sections: List[PromptSection] = SECTIONS,
                          perm_name: str | None = None,
                          tool_names: list[str] | None = None,
                          skill_catalog: list[str] | None = None,
-                         skill_instructions: list[str] | None = None) -> str:
+                         skill_instructions: list[str] | None = None,
+                         cwd: str | None = None) -> str:
     # 小模型不知道自己被部署成什么名字（权重里只有底座信息），
     # 显式注入当前模型名，用户问「你是什么模型」才能如实回答。
     all_sections = list(sections)
+
+    # AGENTS.md 指令链（DSH 对齐）：项目级指令优先级最高
+    instructions_text = render_instructions_section(cwd)
+    if instructions_text:
+        all_sections.append(PromptSection(
+            "project:agents-md-chain", 150,
+            instructions_text,
+        ))
+
     if model_name:
         all_sections.append(PromptSection(
             "deployment:model-identity", -99,
