@@ -98,6 +98,65 @@ plexus-harness/
   危险片段黑名单（不可逆操作）、进程树清理 + 环境变量脱敏
 - `probe_backends()` 返回当前机器上各后端可用性，启动日志里也会打印
 
+## 工具策略门（对齐 DSH 的 tools/pre-execute）
+
+沙箱管「进程能碰到哪些文件」，策略门管「这一次调用要不要放行」，两者分层、互不替代。
+
+DSH 的工具水线顺序：
+
+```
+tools/pre-execute（可扩展 allow/deny/ask 门）
+  → 单调守卫（不可重排）
+  → tools/execute（超时 / 重试 / metrics 环绕包装）
+  → tools/post-execute（检查 / 替换结果）
+  → finalizeContent → tools/result（只观察的通知）
+```
+
+本项目的 `tools/execute` 由 `ToolExecutor` 承担；`tools/pre-execute` 由
+`plexus/tools/policy.py` 的 `PreExecuteChain` 承担。
+
+### 决策模型
+
+| 决策 | 含义 | 后续行为 |
+| --- | --- | --- |
+| `allow` | 本层没有拒绝 | 继续交给下一个监听器 / 进入执行水线 |
+| `deny(reason)` | 拒绝这次调用 | 工具主体跳过，把原因作为 ToolMessage 回给模型 |
+| `ask(reason?)` | 需要外部决定 | 转人工审批；批准才执行，拒绝或超时都不执行 |
+
+- 监听器返回 `None` 等价于 DSH 的 `next()`：我没意见，交给下一个
+- 监听器抛异常按 `deny` 处理——策略出错宁可拒绝，也不能误放行
+- **`ask` 在没有审批服务时降级为 `deny`**（对齐 DSH 的
+  *missing approval support turns `ask` into denial*），绝不静默放行
+- 链是可重排的：监听器带 `order`，小的先跑；同 order 按注册顺序
+
+### 配置
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PLEXUS_HITL` | 设为 `0` 关闭审批监听器 | `1`（启用） |
+| `PLEXUS_HITL_TOOLS` | 需要人工审批的工具名，逗号分隔 | `run_shell,write_file` |
+| `PLEXUS_DENY_TOOLS` | 强制禁用的工具名，逗号分隔 | 空 |
+| `PLEXUS_HITL_TIMEOUT` | 审批等待秒数，超时按拒绝处理 | `300` |
+
+`deny` 监听器 `order=0` 先于 `approval` 监听器 `order=1`，所以禁用优先于审批。
+
+### 扩展方式
+
+```python
+from plexus.tools.policy import PreExecuteChain, PreToolDecision
+
+def my_policy(ctx):
+    if ctx.tool == "web_fetch" and ctx.permission != "Full access":
+        return PreToolDecision.deny("低权限下不允许联网抓取")
+    return None                      # 交给下一个监听器
+
+chain = PreExecuteChain()
+chain.add(my_policy, name="my_policy", order=5)
+```
+
+`ctx` 里带 `tool` / `args` / `session_id` / `permission`，可按权限、按参数、按会话
+差异化决策。传给 `create_harness(pre_execute=chain)` 即生效。
+
 ## MCP 接入
 
 设置页「MCP 服务」可直接增删改、连接/断开 server；配置落在

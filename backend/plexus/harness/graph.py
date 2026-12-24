@@ -25,6 +25,13 @@ from ..context.manager import ContextManager
 from ..model.messages import lc_to_message
 from ..model.provider import ModelProvider
 from ..tools.executor import ToolExecutor
+from ..tools.policy import (
+    ASK,
+    DENY,
+    PreExecuteChain,
+    PreExecuteContext,
+    default_pre_execute_chain,
+)
 from .events import AgentEvent
 from .prompt import SYSTEM_PROMPT
 from .state import AgentState, merge_usage
@@ -142,6 +149,8 @@ def create_harness(
     session_id: str = "",
     context_storage: Any = None,
     tool_executor: ToolExecutor | None = None,
+    pre_execute: PreExecuteChain | None = None,
+    permission: str = "",
 ) -> Any:
     """构建并编译一个 ReAct 主循环图。
 
@@ -153,6 +162,8 @@ def create_harness(
     - session_id   : 审批按会话隔离（多个会话并发时互不串台）
     - context_storage: 长对话外置存储；传入后被窗口裁掉的历史会归档并可召回
     - tool_executor: 工具执行水线（超时/重试/metrics）；不传则按环境变量建一个默认的
+    - pre_execute  : tools/pre-execute 策略链（allow/deny/ask）；不传则按环境变量建默认链
+    - permission   : 权限级别文案，透传给策略监听器（便于按权限差异化决策）
     返回已 compile 的 LangGraph 图。
     """
     prompt_text = system_prompt or SYSTEM_PROMPT
@@ -175,14 +186,16 @@ def create_harness(
     context_manager = ContextManager(max_tokens=context_budget, storage=context_storage)
     archived_keys: set[str] = set()
 
-    # ---- HITL：哪些工具执行前必须人工批准 ----
-    hitl_tools: set[str] = set()
-    if hitl is not None and os.getenv("PLEXUS_HITL", "1") != "0":
-        hitl_tools = {
-            name.strip()
-            for name in os.getenv("PLEXUS_HITL_TOOLS", "run_shell,write_file").split(",")
-            if name.strip()
-        }
+    # ---- tools/pre-execute：可重排的策略 waterfall（allow / deny / ask）----
+    # 与沙箱分工：沙箱管 OS 级文件系统隔离，这里管「这一次调用要不要放行」。
+    # 没传 hitl 时不挂审批监听器：子 Agent 这类无审批服务的运行若挂了审批，
+    # 所有 ask 都会按 DSH 语义降级成 deny，反而把 run_shell 全禁掉。
+    if pre_execute is not None:
+        policy_chain = pre_execute
+    elif hitl is not None:
+        policy_chain = default_pre_execute_chain()
+    else:
+        policy_chain = default_pre_execute_chain(hitl_tools=set())
     hitl_timeout = float(os.getenv("PLEXUS_HITL_TIMEOUT", "300"))
 
     # ---- 节点 1：思考（调模型）----
@@ -324,21 +337,43 @@ def create_harness(
             if tool is None:
                 out = f"[未知工具: {tc['name']}]"
             else:
-                # 高风险工具执行前挂起等人工批准；拒绝/超时就不执行，
-                # 把明确结果回传给模型，让它自己调整方案。
-                if hitl is not None and tc["name"] in hitl_tools:
+                # tools/pre-execute：策略链决定放行 / 拒绝 / 转人工审批。
+                # 拒绝与审批不通过都不执行工具主体，把明确原因回传给模型，让它自己调整方案。
+                decision = policy_chain.evaluate(
+                    PreExecuteContext(
+                        tool=tc["name"], args=tc["args"] or {},
+                        session_id=session_id, permission=permission,
+                    ),
+                    approval_available=hitl is not None,
+                )
+                if decision.kind == DENY:
+                    results.append(ToolMessage(
+                        content=f"工具调用被拒绝：{tc['name']} 未执行（{decision.reason}）",
+                        tool_call_id=tc["id"],
+                    ))
+                    continue
+                if decision.kind == ASK:
+                    # 策略链已保证 ask 只在有审批服务时出现；这里再兜一层，
+                    # 避免有人传了自定义链却没传 hitl，导致 AttributeError。
+                    if hitl is None:
+                        results.append(ToolMessage(
+                            content=f"工具调用被拒绝：{tc['name']} 未执行"
+                                    f"（需要人工审批，但当前没有可用的审批服务）",
+                            tool_call_id=tc["id"],
+                        ))
+                        continue
                     approval = hitl.ask(
-                        f"模型请求执行工具 {tc['name']}，是否允许？",
+                        decision.reason or f"模型请求执行工具 {tc['name']}，是否允许？",
                         tool=tc["name"], args=tc["args"], session_id=session_id,
                     )
-                    decision = await hitl.wait(approval.id, timeout=hitl_timeout)
-                    if decision != "allowed":
-                        if decision == "denied":
+                    verdict = await hitl.wait(approval.id, timeout=hitl_timeout)
+                    if verdict != "allowed":
+                        if verdict == "denied":
                             reason = "用户拒绝执行"
-                        elif decision == "timeout":
+                        elif verdict == "timeout":
                             reason = "审批超时，已按拒绝处理"
                         else:
-                            reason = f"审批未通过（{decision}）"
+                            reason = f"审批未通过（{verdict}）"
                         results.append(ToolMessage(
                             content=f"{reason}：{tc['name']} 未执行",
                             tool_call_id=tc["id"],

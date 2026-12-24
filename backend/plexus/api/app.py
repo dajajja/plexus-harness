@@ -1081,6 +1081,7 @@ async def _run_subagent_once(
         model, tools, max_steps=max_steps,
         system_prompt=system_prompt,
         session_id=f"delegate-{uuid.uuid4().hex[:8]}",
+        permission=perm_label,
     )
     loop = HarnessLoop(graph, max_steps=max_steps)
     sub_prompt = prompt if not context else f"{prompt}\n\n（父任务上下文：{context}）"
@@ -1364,6 +1365,8 @@ async def run(req: RunRequest):
             ),
             hitl=_HITL, session_id=session_id,
             context_storage=_CONTEXT_STORAGE,
+            # 权限文案透传给 tools/pre-execute 策略层，便于按权限差异化决策
+            permission=perm_label,
             # 工具执行水线：每次调用把耗时/重试/超时落到结构化事件日志，便于排障与计费分析
             tool_executor=ToolExecutor(
                 on_metric=lambda m: _RUNTIME.agent_log.log("tool_metric", m),
