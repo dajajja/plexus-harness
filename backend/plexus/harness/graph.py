@@ -24,6 +24,7 @@ from langgraph.graph import END, START, StateGraph
 from ..context.manager import ContextManager
 from ..model.messages import lc_to_message
 from ..model.provider import ModelProvider
+from ..tools.executor import ToolExecutor
 from .events import AgentEvent
 from .prompt import SYSTEM_PROMPT
 from .state import AgentState, merge_usage
@@ -140,6 +141,7 @@ def create_harness(
     hitl: Any = None,
     session_id: str = "",
     context_storage: Any = None,
+    tool_executor: ToolExecutor | None = None,
 ) -> Any:
     """构建并编译一个 ReAct 主循环图。
 
@@ -150,10 +152,15 @@ def create_harness(
     - hitl         : HITLManager；传入后 run_shell / write_file 执行前会挂起等人工批准
     - session_id   : 审批按会话隔离（多个会话并发时互不串台）
     - context_storage: 长对话外置存储；传入后被窗口裁掉的历史会归档并可召回
+    - tool_executor: 工具执行水线（超时/重试/metrics）；不传则按环境变量建一个默认的
     返回已 compile 的 LangGraph 图。
     """
     prompt_text = system_prompt or SYSTEM_PROMPT
     tools_map: Dict[str, BaseTool] = {t.name: t for t in tools}
+
+    # ---- 工具执行水线：超时 / 重试 / metrics ----
+    # 调用方可以传自定义 executor（带 metrics 上报）；不传就用环境变量默认配置。
+    executor = tool_executor or ToolExecutor()
 
     # ---- 上下文预算：按模型窗口算，而不是固定条数 ----
     # PLEXUS_CONTEXT_WINDOW 可显式覆盖（云端模型窗口通常比默认 8192 大）；
@@ -338,8 +345,10 @@ def create_harness(
                         ))
                         continue
                 try:
-                    out = await tool.ainvoke(tc["args"])
-                except Exception as exc:      # 工具错误回传给模型自纠
+                    # 走执行水线：超时熔断 + 幂等工具重试 + metrics 上报；
+                    # 返回值永远是字符串，工具异常已在 executor 内部转成错误文本。
+                    out = await executor.execute(tool, tc["name"], tc["args"])
+                except Exception as exc:      # executor 理论上不抛，兜底防图节点崩溃
                     out = f"工具执行出错: {exc}"
             out_str = str(out)
             # 图片文件：read_file 返回 __IMAGE_FILE__:path，这里转成多模态 HumanMessage
