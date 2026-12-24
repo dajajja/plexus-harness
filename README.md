@@ -157,6 +157,80 @@ chain.add(my_policy, name="my_policy", order=5)
 `ctx` 里带 `tool` / `args` / `session_id` / `permission`，可按权限、按参数、按会话
 差异化决策。传给 `create_harness(pre_execute=chain)` 即生效。
 
+## 工具结果水线（对齐 DSH 的 tools/post-execute / finalizeContent / tools/result）
+
+策略门管「要不要执行」，结果水线管「执行完了怎么收敛成一个结果」。
+
+DSH 的硬约束是 **一次调用、一个权威结果**：参数非法、策略拒绝、审批未通过、
+超时、包装失败、工具主体失败、后置策略失败、归一化失败——全部收敛成唯一一个
+model-facing 结果，不允许出现两个，也不允许某条分支自己拼字符串。
+
+本项目用 `plexus/tools/outcome.py` 的 `ToolOutcome` 承载这个权威结果：
+
+| 状态 | 含义 |
+| --- | --- |
+| `ok` | 执行成功 |
+| `error` | 工具主体失败 / 未知工具 / 加载失败 |
+| `denied` | 策略门拒绝、或需要审批但没有审批服务 |
+| `aborted` | 审批被拒绝 / 审批超时 |
+| `timeout` | 执行水线超时熔断 |
+
+`ToolOutcome` 是 frozen dataclass，只能通过 `with_content()` / `replace()` 产出新实例，
+观察者拿不到可改写入口——这样「权威结果只发布一次」才成立。
+
+### 三段后置处理
+
+```
+tools/pre-execute → 单调守卫 → tools/execute → tools/post-execute
+  → finalizeContent → tools/result
+```
+
+1. **`tools/post-execute`**（`PostExecuteChain`，可重排）
+   可以替换展示内容、附带上下文；监听器返回 `None` = `next()`。
+   后置阶段出错不会把成功结果变成失败（与前置相反：前置出错宁可拒绝）。
+2. **`finalizeContent`**（`FinalizerRegistry`，工具级可选函数）
+   内容层最后一道不变式，同时覆盖正常结果与失败结果。默认实现保证内容非空，
+   避免模型收到空 `ToolMessage` 后无从判断。
+3. **`tools/result`**（`on_result` 钩子）
+   只观察，拿到的是不可变结果，不能改写。
+
+> 注意：内容替换不是保密边界。真要挡住程序化消费方，应该拒绝这次调用
+> 或替换 canonical 值本身，而不是只改展示文本。
+
+### 配置
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PLEXUS_TOOL_RESULT_CHARS` | 结果截断上限（字符） | `4000` |
+| `PLEXUS_TOOL_TIMEOUT` | 单次工具执行超时（秒） | `180` |
+| `PLEXUS_TOOL_RETRIES` | 幂等工具重试次数 | `1` |
+| `PLEXUS_TOOL_RETRY_TOOLS` | 允许重试的工具名 | `read_file,list_dir,web_fetch` |
+
+有副作用的工具（`run_shell` / `write_file` / `edit_file` / `apply_patch`）即使在
+`PLEXUS_TOOL_RETRY_TOOLS` 里配了也会被强制剔除，防止重复执行。
+
+### 扩展方式
+
+```python
+from plexus.tools.post_execute import PostExecuteChain, FinalizerRegistry
+
+def mask_secret(outcome):
+    if "sk-" in outcome.content:
+        return outcome.with_content("[已脱敏]")
+    return None                       # 不修改
+
+chain = PostExecuteChain()
+chain.add(mask_secret, name="mask", order=0)
+
+reg = FinalizerRegistry()
+reg.register("run_shell", lambda o: o.content.strip() or "(命令无输出)")
+
+create_harness(..., post_execute=chain, finalizers=reg)
+```
+
+`tool_result` 流式事件现在带 `status` 与 `tool` 等元数据，前端可据此区分
+成功 / 拒绝 / 超时 / 失败，不必再猜内容字符串。
+
 ## MCP 接入
 
 设置页「MCP 服务」可直接增删改、连接/断开 server；配置落在

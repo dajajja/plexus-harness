@@ -19,6 +19,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Set
 
+from .outcome import ToolOutcome, failed, ok
+from .outcome import timed_out as timed_out_outcome
+
 # 有副作用、绝不重试的工具
 NEVER_RETRY_TOOLS: Set[str] = {"run_shell", "write_file", "edit_file", "apply_patch"}
 
@@ -82,6 +85,18 @@ class ToolExecutor:
 
         成功返回 str(out)；失败返回「工具执行出错: ...」或「工具执行超时: ...」，
         让模型自己看到明确原因并调整方案。
+
+        需要区分成功/失败状态时用 execute_outcome——字符串形态丢失了状态信息。
+        """
+        outcome = await self.execute_outcome(tool, name, args)
+        return outcome.content
+
+    async def execute_outcome(self, tool: Any, name: str,
+                              args: Dict[str, Any]) -> ToolOutcome:
+        """执行一个工具调用，返回带状态的权威结果（永不抛异常）。
+
+        对齐 DSH：body failure / timeout / wrapper failure 都收敛成
+        唯一一个 ToolOutcome，状态不丢，调用方不必靠字符串前缀猜。
         """
         retryable = name in self.retry_tools
         attempts_allowed = (self.max_retries + 1) if retryable else 1
@@ -98,7 +113,8 @@ class ToolExecutor:
                     output_chars=len(str(out)),
                 )
                 self._emit(ex)
-                return str(out)
+                return ok(name, str(out), attempts=attempt,
+                          duration_ms=ex.duration_ms)
             except asyncio.TimeoutError:
                 timed_out = True
                 last_error = f"超过 {self.timeout:g}s 未返回"
@@ -112,8 +128,8 @@ class ToolExecutor:
         )
         self._emit(ex)
         if timed_out:
-            return f"工具执行超时：{name} {last_error}"
-        return f"工具执行出错: {last_error}"
+            return timed_out_outcome(name, last_error, duration_ms=ex.duration_ms)
+        return failed(name, last_error, duration_ms=ex.duration_ms)
 
 
 __all__ = ["ToolExecutor", "ToolExecution", "NEVER_RETRY_TOOLS"]

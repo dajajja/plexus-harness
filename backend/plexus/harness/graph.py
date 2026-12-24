@@ -15,7 +15,8 @@ LangGraph 用图把节点和条件边描述出来，天然支持 checkpoint 断�
 from __future__ import annotations
 import asyncio
 import os
-from typing import Any, AsyncIterator, Dict, List, Optional
+from dataclasses import replace
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -25,6 +26,12 @@ from ..context.manager import ContextManager
 from ..model.messages import lc_to_message
 from ..model.provider import ModelProvider
 from ..tools.executor import ToolExecutor
+from ..tools.outcome import ToolOutcome, denied, aborted, failed
+from ..tools.post_execute import (
+    FinalizerRegistry,
+    PostExecuteChain,
+    default_post_execute_chain,
+)
 from ..tools.policy import (
     ASK,
     DENY,
@@ -150,6 +157,9 @@ def create_harness(
     context_storage: Any = None,
     tool_executor: ToolExecutor | None = None,
     pre_execute: PreExecuteChain | None = None,
+    post_execute: PostExecuteChain | None = None,
+    finalizers: FinalizerRegistry | None = None,
+    on_result: Callable[[ToolOutcome], None] | None = None,
     permission: str = "",
 ) -> Any:
     """构建并编译一个 ReAct 主循环图。
@@ -163,6 +173,9 @@ def create_harness(
     - context_storage: 长对话外置存储；传入后被窗口裁掉的历史会归档并可召回
     - tool_executor: 工具执行水线（超时/重试/metrics）；不传则按环境变量建一个默认的
     - pre_execute  : tools/pre-execute 策略链（allow/deny/ask）；不传则按环境变量建默认链
+    - post_execute : tools/post-execute 后置链（替换内容/block/附上下文）；不传则用默认链
+    - finalizers   : 按工具登记的 finalizeContent；不传则只用默认「保证非空」实现
+    - on_result    : tools/result 观察钩子（只读，拿到的是不可变权威结果）
     - permission   : 权限级别文案，透传给策略监听器（便于按权限差异化决策）
     返回已 compile 的 LangGraph 图。
     """
@@ -197,6 +210,14 @@ def create_harness(
     else:
         policy_chain = default_pre_execute_chain(hitl_tools=set())
     hitl_timeout = float(os.getenv("PLEXUS_HITL_TIMEOUT", "300"))
+
+    # ---- tools/post-execute + finalizeContent：结果的后置收敛 ----
+    # 后置链可替换展示内容；finalizer 保证内容层最后一道不变式（非空）。
+    # tools/result 只观察不可变权威结果，不能改写它。
+    post_chain = post_execute if post_execute is not None else default_post_execute_chain(
+        int(os.getenv("PLEXUS_TOOL_RESULT_CHARS", "4000"))
+    )
+    finalizer_registry = finalizers if finalizers is not None else FinalizerRegistry()
 
     # ---- 节点 1：思考（调模型）----
     async def agent_node(state: AgentState) -> Dict[str, Any]:
@@ -330,62 +351,84 @@ def create_harness(
         last = state["messages"][-1]          # 上一轮模型的 AIMessage
         results = []
         extra_image_msgs: List[HumanMessage] = []
-        _MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                 ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp"}
+
+        def publish(outcome: ToolOutcome) -> ToolMessage:
+            """把权威结果发布成 ToolMessage。
+
+            对齐 DSH：一次调用只发布一个结果。这里统一做三段后置处理——
+            post-execute（替换内容）→ finalizeContent（最后不变式）→ tools/result（只观察）。
+            任何一条分支（拒绝 / 审批未通过 / 未知工具 / 超时 / 失败）都走这里，
+            不允许各自拼字符串。
+            """
+            settled = post_chain.run(outcome)
+            settled = finalizer_registry.finalize(settled)
+            if on_result is not None:
+                try:
+                    on_result(settled)      # 只观察：拿到的是不可变结果，不能改写
+                except Exception:           # noqa: BLE001 - 观察钩子出错不能影响主循环
+                    pass
+            return ToolMessage(
+                content=settled.content,
+                tool_call_id=settled.tool_call_id,
+                additional_kwargs={"status": settled.status, **settled.to_meta()},
+                status="success" if settled.ok else "error",
+            )
+
         for tc in last.tool_calls:            # 模型请求的工具调用列表
             tool = tools_map.get(tc["name"])
             if tool is None:
-                out = f"[未知工具: {tc['name']}]"
-            else:
-                # tools/pre-execute：策略链决定放行 / 拒绝 / 转人工审批。
-                # 拒绝与审批不通过都不执行工具主体，把明确原因回传给模型，让它自己调整方案。
-                decision = policy_chain.evaluate(
-                    PreExecuteContext(
-                        tool=tc["name"], args=tc["args"] or {},
-                        session_id=session_id, permission=permission,
-                    ),
-                    approval_available=hitl is not None,
-                )
-                if decision.kind == DENY:
-                    results.append(ToolMessage(
-                        content=f"工具调用被拒绝：{tc['name']} 未执行（{decision.reason}）",
+                results.append(publish(failed(
+                    tc["name"], "未知工具", tool_call_id=tc["id"],
+                    content=f"[未知工具: {tc['name']}]",
+                )))
+                continue
+            # tools/pre-execute：策略链决定放行 / 拒绝 / 转人工审批。
+            # 拒绝与审批不通过都不执行工具主体，把明确原因回传给模型，让它自己调整方案。
+            decision = policy_chain.evaluate(
+                PreExecuteContext(
+                    tool=tc["name"], args=tc["args"] or {},
+                    session_id=session_id, permission=permission,
+                ),
+                approval_available=hitl is not None,
+            )
+            if decision.kind == DENY:
+                results.append(publish(denied(tc["name"], decision.reason,
+                                              tool_call_id=tc["id"])))
+                continue
+            if decision.kind == ASK:
+                # 策略链已保证 ask 只在有审批服务时出现；这里再兜一层，
+                # 避免有人传了自定义链却没传 hitl，导致 AttributeError。
+                if hitl is None:
+                    results.append(publish(denied(
+                        tc["name"], "需要人工审批，但当前没有可用的审批服务",
                         tool_call_id=tc["id"],
-                    ))
+                    )))
                     continue
-                if decision.kind == ASK:
-                    # 策略链已保证 ask 只在有审批服务时出现；这里再兜一层，
-                    # 避免有人传了自定义链却没传 hitl，导致 AttributeError。
-                    if hitl is None:
-                        results.append(ToolMessage(
-                            content=f"工具调用被拒绝：{tc['name']} 未执行"
-                                    f"（需要人工审批，但当前没有可用的审批服务）",
-                            tool_call_id=tc["id"],
-                        ))
-                        continue
-                    approval = hitl.ask(
-                        decision.reason or f"模型请求执行工具 {tc['name']}，是否允许？",
-                        tool=tc["name"], args=tc["args"], session_id=session_id,
-                    )
-                    verdict = await hitl.wait(approval.id, timeout=hitl_timeout)
-                    if verdict != "allowed":
-                        if verdict == "denied":
-                            reason = "用户拒绝执行"
-                        elif verdict == "timeout":
-                            reason = "审批超时，已按拒绝处理"
-                        else:
-                            reason = f"审批未通过（{verdict}）"
-                        results.append(ToolMessage(
-                            content=f"{reason}：{tc['name']} 未执行",
-                            tool_call_id=tc["id"],
-                        ))
-                        continue
-                try:
-                    # 走执行水线：超时熔断 + 幂等工具重试 + metrics 上报；
-                    # 返回值永远是字符串，工具异常已在 executor 内部转成错误文本。
-                    out = await executor.execute(tool, tc["name"], tc["args"])
-                except Exception as exc:      # executor 理论上不抛，兜底防图节点崩溃
-                    out = f"工具执行出错: {exc}"
-            out_str = str(out)
+                approval = hitl.ask(
+                    decision.reason or f"模型请求执行工具 {tc['name']}，是否允许？",
+                    tool=tc["name"], args=tc["args"], session_id=session_id,
+                )
+                verdict = await hitl.wait(approval.id, timeout=hitl_timeout)
+                if verdict != "allowed":
+                    if verdict == "denied":
+                        reason = "用户拒绝执行"
+                    elif verdict == "timeout":
+                        reason = "审批超时，已按拒绝处理"
+                    else:
+                        reason = f"审批未通过（{verdict}）"
+                    results.append(publish(aborted(tc["name"], reason,
+                                                   tool_call_id=tc["id"])))
+                    continue
+            try:
+                # 走执行水线：超时熔断 + 幂等工具重试 + metrics 上报。
+                # 返回带状态的权威结果，成功/失败/超时不再靠字符串前缀猜。
+                outcome = await executor.execute_outcome(tool, tc["name"], tc["args"])
+            except Exception as exc:      # executor 理论上不抛，兜底防图节点崩溃
+                results.append(publish(failed(tc["name"], str(exc),
+                                              tool_call_id=tc["id"])))
+                continue
+            outcome = replace(outcome, tool=tc["name"], tool_call_id=tc["id"])
+            out_str = outcome.content
             # 图片文件：read_file 返回 __IMAGE_FILE__:path，这里转成多模态 HumanMessage
             if out_str.startswith("__IMAGE_FILE__:"):
                 from pathlib import Path as _P
@@ -400,10 +443,11 @@ def create_harness(
                     extra_image_msgs.append(HumanMessage(content=build_attachment_parts(att)))
                     out_str = f"图片 {img_path.name} 已压缩并作为多模态消息加载，请直接观察图片内容。"
                 except Exception as exc:
-                    out_str = f"加载图片失败: {exc}"
-            results.append(
-                ToolMessage(content=out_str, tool_call_id=tc["id"])
-            )
+                    results.append(publish(failed(tc["name"], str(exc),
+                                                  tool_call_id=tc["id"])))
+                    continue
+            # 保留水线给出的状态（ok / error / timeout），只替换可能被改写的内容。
+            results.append(publish(outcome.with_content(out_str)))
         results.extend(extra_image_msgs)
         return {"messages": results}
 
@@ -569,7 +613,15 @@ class HarnessLoop:
                             yield AgentEvent("tool_call", {"name": tc["name"], "args": tc["args"]}, step)
                         streamed = ""
                     elif isinstance(m, ToolMessage):
-                        yield AgentEvent("tool_result", {"content": str(m.content)}, step)
+                        # 带上权威状态与元数据，前端据此区分成功/拒绝/超时/失败，
+                        # 不必再去猜内容字符串。
+                        _meta = dict(m.additional_kwargs or {})
+                        _status = _meta.pop("status", "success" if getattr(m, "status", None) == "success" else "error")
+                        yield AgentEvent("tool_result", {
+                            "content": str(m.content),
+                            "status": _status,
+                            **{k: v for k, v in _meta.items() if k not in ("status", "ok")},
+                        }, step)
                 seen = len(msgs)
                 if state.get("final"):
                     final_text = state["final"]

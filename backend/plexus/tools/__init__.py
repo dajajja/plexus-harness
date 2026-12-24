@@ -2,6 +2,7 @@
 """P3 工具契约层：内置工具集 + 动态注册表 + 结果归一化/截断。"""
 
 from .builtin import add, builtin_tools, make_file_tools, multiply, web_fetch
+from .outcome import ToolOutcome
 from .policy import (
     ALLOW,
     ASK,
@@ -12,6 +13,13 @@ from .policy import (
     approval_listener,
     default_pre_execute_chain,
     deny_listener,
+)
+from .post_execute import (
+    FinalizerRegistry,
+    PostExecuteChain,
+    default_post_execute_chain,
+    error_tagging_listener,
+    truncating_listener,
 )
 from .registry import ToolRegistry
 from .result import MAX_RESULT_CHARS, ToolResult, truncate
@@ -35,4 +43,10 @@ __all__ = [
     "approval_listener",
     "deny_listener",
     "default_pre_execute_chain",
+    "ToolOutcome",
+    "PostExecuteChain",
+    "FinalizerRegistry",
+    "default_post_execute_chain",
+    "error_tagging_listener",
+    "truncating_listener",
 ]
