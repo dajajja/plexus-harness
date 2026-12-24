@@ -307,6 +307,9 @@ async def lifespan(_app: "FastAPI"):
     print(f"   SYSTEM_PROMPT 字数: {len(SYSTEM_PROMPT)}")
     print(f"   工具: {[t.name for t in tools]}")
     print(f"   Workspace: {workspace}")
+    from plexus.sandbox import probe_backends, resolve_mode
+    _sb_mode = resolve_mode(None)
+    print(f"   沙箱模式: {_sb_mode.value} | 后端探测: {probe_backends()}")
     print(f"   内核插件: {_RUNTIME.kernel.started}")
     print(f"   能力包: {_RUNTIME.skills.list()}")
     print(f"{'='*60}")
@@ -1064,7 +1067,7 @@ async def _run_subagent_once(
     llm = build_llm(model_name)
     model = LangChainModel(llm)
     _RUNTIME.refresh_tool_permissions()
-    all_tools = builtin_tools(workspace) + _RUNTIME.dynamic_tools()
+    all_tools = builtin_tools(workspace, permission=perm_level) + _RUNTIME.dynamic_tools()
     all_tools.append(_RUNTIME.load_skill_tool())
     tools = _filter_tools_by_perm(all_tools, perm_level)
     system_prompt = render_system_prompt(
@@ -1324,7 +1327,8 @@ async def run(req: RunRequest):
 
         perm_level = permission_level_from_label(req.perm)
         perm_label = permission_label(perm_level)
-        all_tools = builtin_tools(workspace)
+        # 权限级别 -> 沙箱模式：read_only/workspace_write/full_access 三档一一对应
+        all_tools = builtin_tools(workspace, permission=perm_level)
         # MCP / 插件动态工具：连接中的 server 工具一起参与本轮
         _RUNTIME.refresh_tool_permissions()
         all_tools.extend(_RUNTIME.dynamic_tools())

@@ -17,6 +17,7 @@ from typing import Iterable, List
 
 from langchain_core.tools import BaseTool, tool
 
+from ..sandbox.modes import SandboxMode, sandbox_mode_from_permission
 from ..sandbox.runner import SandboxRunner
 from .result import ToolResult, truncate
 
@@ -132,8 +133,14 @@ def web_fetch(url: str) -> str:
 
 # ============ Shell 工具（在工作目录内执行命令） ============
 def make_shell_tool(root, *, timeout: float | None = None,
-                    max_output: int | None = None):
-    """操作本地电脑的核心：在工作目录 cwd 下跑 shell 命令。"""
+                    max_output: int | None = None,
+                    mode: SandboxMode | str | None = None,
+                    writable_roots: Iterable[str | Path] | None = None):
+    """操作本地电脑的核心：在工作目录 cwd 下跑 shell 命令。
+
+    mode 决定沙箱三档（read-only / workspace-write / danger-full-access）；
+    不传时由 PLEXUS_SANDBOX_MODE 或默认 workspace-write 决定。
+    """
     base = Path(root).resolve()
     runner = SandboxRunner(
         base,
@@ -141,6 +148,8 @@ def make_shell_tool(root, *, timeout: float | None = None,
                       else os.getenv("PLEXUS_SHELL_TIMEOUT", "60")),
         max_output=int(max_output if max_output is not None
                        else os.getenv("PLEXUS_SHELL_MAX_OUTPUT", "8000")),
+        mode=mode,
+        writable_roots=writable_roots,
     )
 
     @tool
@@ -159,17 +168,23 @@ def make_shell_tool(root, *, timeout: float | None = None,
     return [run_shell]
 
 
-def builtin_tools(workspace: str | Path = "./workspace") -> List[BaseTool]:
-    """完整工具集：计算 + 文件 + shell + 网络。"""
+def builtin_tools(workspace: str | Path = "./workspace",
+                  permission=None) -> List[BaseTool]:
+    """完整工具集：计算 + 文件 + shell + 网络。
+
+    permission 可传 PermissionLevel（或 "read_only"/"workspace_write"/"full_access"
+    字符串），由它映射出沙箱模式；不传时读环境变量。
+    """
     # 上传文件落在 PLEXUS_WORKSPACE/uploads，和会话 cwd 可能不是同一个目录，
     # 所以把它加进文件工具的允许根目录，否则刚上传的文件会读不到。
     extra_roots = [Path(workspace) / "uploads"]
     ws = os.getenv("PLEXUS_WORKSPACE")
     if ws:
         extra_roots.append(Path(ws) / "uploads")
+    mode = sandbox_mode_from_permission(permission) if permission is not None else None
     return [
         add, multiply,
         *make_file_tools(workspace, extra_roots=extra_roots),
-        *make_shell_tool(workspace),
+        *make_shell_tool(workspace, mode=mode, writable_roots=extra_roots),
         web_fetch,
     ]

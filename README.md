@@ -73,6 +73,31 @@ plexus-harness/
 - CORS 不再使用 `"*"`，且 `allow_credentials=False`（鉴权走请求头而非 Cookie）
 - 前端在「设置 → 通用设置 → 后端访问令牌」填入同一 token，所有请求会自动带 `Authorization` 头
 
+## 沙箱（对齐 DeepSeek Harness 的 OS 级隔离）
+
+沙箱**只管控文件系统效果**，网络访问与进程可见性不在管辖范围内。三档模式：
+
+| 模式 | 含义 |
+| --- | --- |
+| `read-only` | 读允许，写一律拒绝 |
+| `workspace-write` | 只允许在工作区（及额外授权目录、临时区）内写 |
+| `danger-full-access` | 绕过隔离，直接 spawn 原始 argv |
+
+三档由平台后端在 spawn 之前落地：
+
+| 平台 | 后端 |
+| --- | --- |
+| Linux | bwrap（`--ro-bind / /` + 可写根 bind 回来），不可用时退到 Landlock |
+| macOS | Seatbelt（`sandbox-exec`，`(allow default) (deny file-write*)` + 放回可写根） |
+| Windows | ACL restricted-token runner；普通进程无法构造受限令牌时如实报告「部分强制执行」 |
+
+- 权限下拉三档与沙箱三档一一对应（`read_only` / `workspace_write` / `full_access`）
+- `PLEXUS_SANDBOX_MODE` 可覆盖默认模式（`read-only` / `workspace-write` / `danger-full-access`）
+- **不做命令白名单**：DSH 的沙箱不检查命令名，命令级策略属于审批层（allow/deny/ask）。
+  这里同样只做 OS 级隔离，叠加三层兜底约束：不经 shell 解释（控制符源头拒绝）、
+  危险片段黑名单（不可逆操作）、进程树清理 + 环境变量脱敏
+- `probe_backends()` 返回当前机器上各后端可用性，启动日志里也会打印
+
 ## MCP 接入
 
 设置页「MCP 服务」可直接增删改、连接/断开 server；配置落在
