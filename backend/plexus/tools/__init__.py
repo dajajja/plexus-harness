@@ -2,6 +2,18 @@
 """P3 工具契约层：内置工具集 + 动态注册表 + 结果归一化/截断。"""
 
 from .builtin import add, builtin_tools, make_file_tools, multiply, web_fetch
+from .guards import (
+    EXEC_TOOLS,
+    READ_ONLY_ALLOWED,
+    WRITE_TOOLS,
+    GuardChain,
+    GuardContext,
+    default_guards,
+    env_guard,
+    no_network_guard,
+    path_guard,
+    readonly_guard,
+)
 from .outcome import ToolOutcome
 from .policy import (
     ALLOW,
@@ -44,6 +56,16 @@ __all__ = [
     "deny_listener",
     "default_pre_execute_chain",
     "ToolOutcome",
+    "GuardChain",
+    "GuardContext",
+    "default_guards",
+    "readonly_guard",
+    "no_network_guard",
+    "path_guard",
+    "env_guard",
+    "READ_ONLY_ALLOWED",
+    "WRITE_TOOLS",
+    "EXEC_TOOLS",
     "PostExecuteChain",
     "FinalizerRegistry",
     "default_post_execute_chain",

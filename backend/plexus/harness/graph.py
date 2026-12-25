@@ -26,6 +26,7 @@ from ..context.manager import ContextManager
 from ..model.messages import lc_to_message
 from ..model.provider import ModelProvider
 from ..tools.executor import ToolExecutor
+from ..tools.guards import GuardChain, GuardContext, default_guards
 from ..tools.outcome import ToolOutcome, denied, aborted, failed
 from ..tools.post_execute import (
     FinalizerRegistry,
@@ -157,6 +158,7 @@ def create_harness(
     context_storage: Any = None,
     tool_executor: ToolExecutor | None = None,
     pre_execute: PreExecuteChain | None = None,
+    guards: GuardChain | None = None,
     post_execute: PostExecuteChain | None = None,
     finalizers: FinalizerRegistry | None = None,
     on_result: Callable[[ToolOutcome], None] | None = None,
@@ -173,6 +175,7 @@ def create_harness(
     - context_storage: 长对话外置存储；传入后被窗口裁掉的历史会归档并可召回
     - tool_executor: 工具执行水线（超时/重试/metrics）；不传则按环境变量建一个默认的
     - pre_execute  : tools/pre-execute 策略链（allow/deny/ask）；不传则按环境变量建默认链
+    - guards       : 单调守卫链（不可重排、不可被审批推翻）；不传则按环境变量建默认链
     - post_execute : tools/post-execute 后置链（替换内容/block/附上下文）；不传则用默认链
     - finalizers   : 按工具登记的 finalizeContent；不传则只用默认「保证非空」实现
     - on_result    : tools/result 观察钩子（只读，拿到的是不可变权威结果）
@@ -210,6 +213,11 @@ def create_harness(
     else:
         policy_chain = default_pre_execute_chain(hitl_tools=set())
     hitl_timeout = float(os.getenv("PLEXUS_HITL_TIMEOUT", "300"))
+
+    # ---- 单调守卫：不可重排、不可被审批推翻的最后一道门 ----
+    # 与策略链的区别：策略链可重排、后注册者可推翻前者的决策；
+    # 守卫只收紧不放松，且排在审批之后——用户批准也解不开守卫的拒绝。
+    guard_chain = guards if guards is not None else default_guards(permission=permission)
 
     # ---- tools/post-execute + finalizeContent：结果的后置收敛 ----
     # 后置链可替换展示内容；finalizer 保证内容层最后一道不变式（非空）。
@@ -419,6 +427,20 @@ def create_harness(
                     results.append(publish(aborted(tc["name"], reason,
                                                    tool_call_id=tc["id"])))
                     continue
+            # 单调守卫：排在审批之后、执行之前。
+            # 审批是「这一次要不要做」的一次性许可，不是「解除系统不变式」的通行证；
+            # 所以即便用户刚刚批准，守卫依然可以拒绝，且无人能推翻。
+            guard_denials = guard_chain.check(GuardContext(
+                tool=tc["name"], args=tc["args"] or {},
+                session_id=session_id, permission=permission,
+                approved=(decision.kind == ASK),
+            ))
+            if guard_denials:
+                results.append(publish(denied(
+                    tc["name"], "；".join(guard_denials),
+                    tool_call_id=tc["id"],
+                )))
+                continue
             try:
                 # 走执行水线：超时熔断 + 幂等工具重试 + metrics 上报。
                 # 返回带状态的权威结果，成功/失败/超时不再靠字符串前缀猜。

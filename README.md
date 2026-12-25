@@ -113,7 +113,8 @@ tools/pre-execute（可扩展 allow/deny/ask 门）
 ```
 
 本项目的 `tools/execute` 由 `ToolExecutor` 承担；`tools/pre-execute` 由
-`plexus/tools/policy.py` 的 `PreExecuteChain` 承担。
+`plexus/tools/policy.py` 的 `PreExecuteChain` 承担；单调守卫由
+`plexus/tools/guards.py` 的 `GuardChain` 承担（见下节「单调守卫」）。
 
 ### 决策模型
 
@@ -157,6 +158,95 @@ chain.add(my_policy, name="my_policy", order=5)
 `ctx` 里带 `tool` / `args` / `session_id` / `permission`，可按权限、按参数、按会话
 差异化决策。传给 `create_harness(pre_execute=chain)` 即生效。
 
+## 单调守卫（对齐 DSH 的 monotonic guard）
+
+策略链和守卫解决的是同一问题的两个层面，不能混为一谈：
+
+| | `tools/pre-execute` | 单调守卫 |
+| --- | --- | --- |
+| 能否重排 | 能，`order` 小的先跑 | **不能**，只有注册顺序 |
+| 能否被推翻 | 能，后注册者可改掉前者决策 | **不能**，一旦拒绝无人能撤销 |
+| 有没有 `allow` | 有 | **没有** |
+| 失败语义 | 抛异常按拒绝 | 抛异常按拒绝 |
+| 适合 | 按上下文灵活判断 | 绝对不能放松的系统不变式 |
+
+DSH 的类型签名是：
+
+```ts
+type ToolGuard = (execution: Readonly<ToolExecution>) => string | undefined
+```
+
+注意**没有 allow**：返回字符串 = 拒绝（字符串即原因），返回 `undefined` = 弃权。
+这种非对称设计是刻意的——守卫只该有「收紧」的权限。如果守卫能返回 `allow`，
+它就能被用来推翻前序拒绝，单调性立刻失效。
+
+本项目对应 `plexus/tools/guards.py` 的 `GuardChain` / `GuardContext`。
+
+### 为什么需要它
+
+waterfall 的固有缺点是后注册的监听器可以推翻前面监听器的决策。这在需要灵活
+判断时是优点，但在「上线环境禁网」「只读模式禁写」这类不变式上是灾难。
+守卫就是给这类不变式准备的、不可撤销的兜底。
+
+### 水线位置
+
+```
+pre-execute -> approval -> monotonic guards -> body -> post-execute
+```
+
+守卫排在**审批之后**。这意味着：用户点了「批准」也推翻不了守卫的拒绝。
+审批是「这一次要不要做」的一次性许可，不是「解除系统不变式」的通行证。
+同理，策略链里的 `allow` 也解不开守卫。
+
+### 不短路
+
+策略链一旦有结论就短路，守卫则**跑完所有守卫再汇总**：
+
+```python
+denials = guard_chain.check(GuardContext(tool="write_file", permission="只读"))
+# -> ["只读权限下不允许调用 write_file", "部署策略禁止执行 shell 命令"]
+```
+
+短路能省一点 CPU，但会让模型只看到第一个错误，反复试探、多跑几轮。
+把全部原因一次性回传，模型更容易一次改对。
+
+### 内置守卫
+
+| 守卫 | 作用 |
+| --- | --- |
+| `readonly_guard()` | 只读权限下拒绝 `write_file` / `edit_file` / `apply_patch` / `run_shell` |
+| `no_network_guard(tools)` | 拒绝指定的联网工具 |
+| `path_guard(checker)` | 把路径校验交给 `checker`，只对带 `path` 参数的工具生效 |
+| `env_guard(allow_shell=False)` | 部署侧不变式：禁掉执行类工具 |
+
+`permission` 是文案（如「只读」「Read only」），`readonly_guard` 做包含匹配，
+避免前端文案微调导致守卫失效。
+
+### 配置
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `PLEXUS_GUARD_NO_SHELL` | 设为 `1` 禁掉所有执行类工具 | `0` |
+| `PLEXUS_GUARD_NO_NETWORK` | 禁止的联网工具名，逗号分隔 | 空 |
+
+默认链始终包含 `readonly`；其余按环境变量按需挂载。
+
+### 扩展方式
+
+```python
+from plexus.tools.guards import GuardChain
+
+def no_prod_write(ctx):
+    if "prod" in str(ctx.args.get("path", "")):
+        return "生产目录禁止写入"
+    return None                      # 弃权
+
+chain = GuardChain()
+chain.add(no_prod_write, name="no_prod_write")   # 注意：没有 order
+```
+
+传给 `create_harness(guards=chain)` 即生效。
+
 ## 工具结果水线（对齐 DSH 的 tools/post-execute / finalizeContent / tools/result）
 
 策略门管「要不要执行」，结果水线管「执行完了怎么收敛成一个结果」。
@@ -181,7 +271,7 @@ model-facing 结果，不允许出现两个，也不允许某条分支自己拼�
 ### 三段后置处理
 
 ```
-tools/pre-execute → 单调守卫 → tools/execute → tools/post-execute
+tools/pre-execute → 审批 → 单调守卫 → tools/execute → tools/post-execute
   → finalizeContent → tools/result
 ```
 
