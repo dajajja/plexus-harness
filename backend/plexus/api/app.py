@@ -242,13 +242,23 @@ _RUNTIME = build_runtime(
 
 
 def _history_from_session_log(session_id: str) -> List[Any]:
-    """没有 checkpoint 时，用会话日志重建模型历史（只取 user / assistant 文本）。
+    """没有 checkpoint 时，用会话日志重建模型历史（对齐 DSH 的 deriveMessages）。
 
-    assistant 是流式分片写入的，连续分片要拼回一条 AIMessage；工具调用/结果
-    不在这里回灌（工具消息必须和 AIMessage.tool_calls 严格配对，缺一半会让
-    供应商直接 400，而日志里没有完整配对所需的信息）。
+    DSH 里模型历史不单独存储，永远从事件日志**重新派生**：日志是唯一真相，
+    回放就是重新派生。本函数照同一套规则做：
+
+      - user 事件           -> HumanMessage
+      - assistant 事件      -> AIMessage（连续分片拼回一条）
+      - tool_call 事件      -> AIMessage(tool_calls=[...])，按 call_id 记账
+      - tool_result 事件    -> ToolMessage(tool_call_id=call_id)，与上面的调用严格配对
+
+    配对规则（缺一不可，否则供应商直接 400）：
+      - 一条 AIMessage 里可以带多个 tool_calls，它们各自的 ToolMessage 必须
+        紧跟其后、且 tool_call_id 逐一对应；
+      - 有调用没结果的（进程崩在半途，或本轮还在跑）一律**整组丢弃**，
+        而不是留下半截调用 —— 半截调用比丢历史更危险。
     """
-    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
     try:
         snapshot = _SESSIONS.load(session_id)
@@ -281,10 +291,82 @@ def _history_from_session_log(session_id: str) -> List[Any]:
                 ))
         elif kind == "assistant":
             buf.append(str(ev.get("text") or ""))
+        elif kind == "tool_call":
+            # 一个 step 里的所有 tool_call 事件属于同一条 AIMessage。
+            # 上一条已经是带 tool_calls 的 AIMessage 且还没收到结果 -> 继续挂在它上面。
+            call_id = str(ev.get("call_id") or "")
+            if not call_id:
+                continue        # 老日志没有 call_id：无法配对，只能放弃这条调用
+            call = {
+                "name": str(ev.get("name") or ""),
+                "args": {},
+                "id": call_id,
+            }
+            # detail 里存的是参数文本；能解析就还原成 dict，解析不了就留空 args
+            raw_detail = ev.get("detail")
+            if isinstance(raw_detail, str) and raw_detail.strip():
+                try:
+                    import ast as _ast
+                    parsed = _ast.literal_eval(raw_detail)
+                    if isinstance(parsed, dict):
+                        call["args"] = parsed
+                except (ValueError, SyntaxError):
+                    pass
+            if not call["name"]:
+                # 兜底：老日志没有 name 字段时，从 text（"调用 xxx"）里取
+                text = str(ev.get("text") or "")
+                if text.startswith("调用 "):
+                    call["name"] = text[3:].strip()
+            if not call["name"]:
+                continue
+            if out and isinstance(out[-1], AIMessage) and getattr(out[-1], "tool_calls", None):
+                prev = out[-1]
+                out[-1] = AIMessage(
+                    content=prev.content,
+                    tool_calls=list(prev.tool_calls) + [call],
+                )
+            else:
+                flush_assistant()
+                out.append(AIMessage(content="", tool_calls=[call]))
+        elif kind == "tool_result":
+            flush_assistant()
+            call_id = str(ev.get("call_id") or "")
+            if not call_id:
+                continue
+            # 优先用完整 content（会话事实）；老日志只有 text 预览，只能退回它。
+            body = ev.get("content")
+            if not isinstance(body, str) or not body:
+                body = str(ev.get("text") or "")
+            out.append(ToolMessage(content=body, tool_call_id=call_id))
         else:
             flush_assistant()
     flush_assistant()
-    return out
+
+    # 收尾校验：把「有调用没结果」的 AIMessage 整组丢弃。
+    # 崩溃 / 打断 / 本轮还在跑的调用都会走到这里，留下半截会让模型 400。
+    answered = {
+        str(m.tool_call_id) for m in out
+        if isinstance(m, ToolMessage) and getattr(m, "tool_call_id", None)
+    }
+    kept: List[Any] = []
+    for m in out:
+        if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+            ids = [str(c.get("id") or "") for c in m.tool_calls]
+            if not all(cid in answered for cid in ids):
+                continue        # 有调用缺结果：整条 AIMessage 丢弃
+        kept.append(m)
+    # 结果消息若其调用已被丢弃，也要一起丢（否则出现孤立 ToolMessage）
+    kept_ids = {
+        str(c.get("id") or "")
+        for m in kept if isinstance(m, AIMessage)
+        for c in (getattr(m, "tool_calls", None) or [])
+    }
+    final: List[Any] = []
+    for m in kept:
+        if isinstance(m, ToolMessage) and str(getattr(m, "tool_call_id", "") or "") not in kept_ids:
+            continue
+        final.append(m)
+    return final
 
 
 @asynccontextmanager
@@ -1493,14 +1575,26 @@ async def run(req: RunRequest):
                     {"name": payload.get("name"), "args": detail[:500]},
                     ev.step,
                 )
-                _COORDINATOR.enqueue(session_id, [record(kind, text=text, detail=detail, step=ev.step)])
+                _COORDINATOR.enqueue(session_id, [record(
+                    kind, text=text, detail=detail, step=ev.step,
+                    call_id=str(payload.get("call_id") or ""),
+                    name=str(payload.get("name") or ""),
+                )])
                 return _sse({"kind": "tool_call", "text": text, "detail": detail, "step": ev.step})
             if kind == "tool_result":
-                text = str(payload.get("content"))[:300]
+                # text 是前端展示用的短预览；content 是模型可见的完整内容（会话事实）。
+                # DSH 明确区分两者：tools/result 是运行时通知（可截断），
+                # tool/result 是会话事实（保存模型可见 content，回放要一字不差）。
+                full = str(payload.get("content") or "")
+                text = full[:300]
                 _RUNTIME.agent_log.log(
-                    "tool_result", {"content": str(payload.get("content"))[:500]}, ev.step,
+                    "tool_result", {"content": full[:500]}, ev.step,
                 )
-                _COORDINATOR.enqueue(session_id, [record(kind, text=text, step=ev.step)])
+                _COORDINATOR.enqueue(session_id, [record(
+                    kind, text=text, step=ev.step, content=full,
+                    call_id=str(payload.get("call_id") or ""),
+                    status=str(payload.get("status") or ""),
+                )])
                 return _sse({"kind": "tool_result", "text": text, "step": ev.step})
             if kind == "end":
                 # 最终回复已经通过 assistant 事件逐段推完了，这里只发结束信号，不重复整段文本。

@@ -366,7 +366,11 @@ class SessionLogStore:
                 raw_time = event.get("time")
                 stamp = int(raw_time) if isinstance(raw_time, (int, float)) and raw_time > 0 else _now_ms()
                 line = {"seq": seq, "time": stamp, "kind": kind}
-                for key in ("text", "detail", "step", "usage", "attachments"):
+                # call_id 是 tool_call / tool_result 的配对键：DSH 把这两类事件当作
+                # 会话事实，回放时靠 callId 重建 AIMessage(tool_calls) + ToolMessage。
+                # 不落盘的话日志就只能当展示流，无法再当模型历史的唯一真相。
+                for key in ("text", "detail", "step", "usage", "attachments",
+                            "call_id", "name", "status", "content"):
                     if event.get(key) is not None:
                         line[key] = event[key]
                 for key in ("synthetic", "model"):
@@ -394,22 +398,32 @@ class SessionLogStore:
         """给崩在半途的 turn 补收尾事件（对齐 DSH：关闭而不是截断）。"""
         if not events or events[-1].get("kind") == "end":
             return []
-        pending = 0
+        # 按 call_id 记账：补的 tool_result 必须带着对应调用的 call_id，
+        # 否则回放时这条调用永远「有调用没结果」，整组历史会被丢掉。
+        pending: List[str] = []
         for event in events:
             kind = event.get("kind")
             if kind == "tool_call":
-                pending += 1
+                pending.append(str(event.get("call_id") or ""))
             elif kind == "tool_result" and pending:
-                pending -= 1
+                cid = str(event.get("call_id") or "")
+                if cid and cid in pending:
+                    pending.remove(cid)
+                else:
+                    pending.pop()      # 老日志没 call_id：退回按顺序出栈
         step = events[-1].get("step", 0)
         closers: List[Dict[str, Any]] = []
-        for _ in range(pending):
-            closers.append({
+        for cid in pending:
+            closer: Dict[str, Any] = {
                 "kind": "tool_result",
                 "text": "[会话中断：这次工具调用没有拿到结果]",
+                "content": "[会话中断：这次工具调用没有拿到结果]",
                 "step": step,
                 "synthetic": True,
-            })
+            }
+            if cid:
+                closer["call_id"] = cid
+            closers.append(closer)
         closers.append({"kind": "end", "text": "", "step": step, "synthetic": True})
         return closers
 

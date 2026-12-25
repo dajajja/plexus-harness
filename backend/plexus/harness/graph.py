@@ -675,7 +675,13 @@ class HarnessLoop:
                                     yield AgentEvent("assistant", {"text": content[i:i+chunk_size]}, step)
                                     await asyncio.sleep(0.02)
                         for tc in (m.tool_calls or []):
-                            yield AgentEvent("tool_call", {"name": tc["name"], "args": tc["args"]}, step)
+                            # call_id 是 tool_call 与 tool_result 的配对键（对齐 DSH 的
+                            # tool/call → tool/result 事实）。没有它，日志就无法重建
+                            # 严格配对的 AIMessage(tool_calls) + ToolMessage 历史。
+                            yield AgentEvent("tool_call", {
+                                "name": tc["name"], "args": tc["args"],
+                                "call_id": str(tc.get("id") or ""),
+                            }, step)
                         streamed = ""
                     elif isinstance(m, ToolMessage):
                         # 带上权威状态与元数据，前端据此区分成功/拒绝/超时/失败，
@@ -685,6 +691,7 @@ class HarnessLoop:
                         yield AgentEvent("tool_result", {
                             "content": str(m.content),
                             "status": _status,
+                            "call_id": str(getattr(m, "tool_call_id", "") or ""),
                             **{k: v for k, v in _meta.items() if k not in ("status", "ok")},
                         }, step)
                 seen = len(msgs)
