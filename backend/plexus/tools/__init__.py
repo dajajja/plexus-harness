@@ -2,6 +2,16 @@
 """P3 工具契约层：内置工具集 + 动态注册表 + 结果归一化/截断。"""
 
 from .builtin import add, builtin_tools, make_file_tools, multiply, web_fetch
+from .concurrency import (
+    EXCLUSIVE,
+    PARALLEL,
+    PARALLEL_SAFE_TOOLS,
+    PlannedCall,
+    execution_mode,
+    group,
+    plan,
+    run_ordered,
+)
 from .guards import (
     EXEC_TOOLS,
     READ_ONLY_ALLOWED,
@@ -56,6 +66,14 @@ __all__ = [
     "deny_listener",
     "default_pre_execute_chain",
     "ToolOutcome",
+    "PARALLEL",
+    "EXCLUSIVE",
+    "PARALLEL_SAFE_TOOLS",
+    "PlannedCall",
+    "execution_mode",
+    "plan",
+    "group",
+    "run_ordered",
     "GuardChain",
     "GuardContext",
     "default_guards",

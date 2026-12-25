@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 from dataclasses import replace
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Tuple
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
@@ -25,6 +25,7 @@ from langgraph.graph import END, START, StateGraph
 from ..context.manager import ContextManager
 from ..model.messages import lc_to_message
 from ..model.provider import ModelProvider
+from ..tools.concurrency import PlannedCall, plan, run_ordered
 from ..tools.executor import ToolExecutor
 from ..tools.guards import GuardChain, GuardContext, default_guards
 from ..tools.outcome import ToolOutcome, denied, aborted, failed
@@ -382,16 +383,23 @@ def create_harness(
                 status="success" if settled.ok else "error",
             )
 
-        for tc in last.tool_calls:            # 模型请求的工具调用列表
-            tool = tools_map.get(tc["name"])
-            if tool is None:
-                results.append(publish(failed(
-                    tc["name"], "未知工具", tool_call_id=tc["id"],
-                    content=f"[未知工具: {tc['name']}]",
-                )))
+        # ---- 阶段一：前置门（策略 / 审批 / 守卫），严格串行 ----
+        # 这一段不并发，理由是：审批要等用户交互，策略监听器可能依赖共享状态，
+        # 并发化只会引入难以推理的交错。DSH 的并发主张针对的是「工具主体」。
+        # 前置阶段就短路的调用不进执行队列，直接占据自己的结果槽位。
+        #
+        # 用 (idx, tc, kind) 元组贯穿全程：idx 是它在模型 tool_calls 里的原始位置，
+        # 不能事后用 tool_calls.index(tc) 反查——dict 是按值比较的，
+        # 两个参数完全相同的调用会都命中第一个，索引就错乱了。
+        early: Dict[int, ToolOutcome] = {}      # 位置 -> 已确定的结果
+        pending: List[Tuple[int, Dict[str, Any], str]] = []
+        for idx, tc in enumerate(last.tool_calls):
+            if tools_map.get(tc["name"]) is None:
+                early[idx] = failed(tc["name"], "未知工具", tool_call_id=tc["id"],
+                                    content=f"[未知工具: {tc['name']}]")
                 continue
-            # tools/pre-execute：策略链决定放行 / 拒绝 / 转人工审批。
-            # 拒绝与审批不通过都不执行工具主体，把明确原因回传给模型，让它自己调整方案。
+            # 策略链只跑一次：它的判定结果要同时用于放行判断和后续守卫的
+            # approved 标记，重复执行既浪费也可能因监听器有副作用而不一致。
             decision = policy_chain.evaluate(
                 PreExecuteContext(
                     tool=tc["name"], args=tc["args"] or {},
@@ -400,56 +408,91 @@ def create_harness(
                 approval_available=hitl is not None,
             )
             if decision.kind == DENY:
-                results.append(publish(denied(tc["name"], decision.reason,
-                                              tool_call_id=tc["id"])))
+                early[idx] = denied(tc["name"], decision.reason,
+                                    tool_call_id=tc["id"])
                 continue
-            if decision.kind == ASK:
-                # 策略链已保证 ask 只在有审批服务时出现；这里再兜一层，
-                # 避免有人传了自定义链却没传 hitl，导致 AttributeError。
-                if hitl is None:
-                    results.append(publish(denied(
-                        tc["name"], "需要人工审批，但当前没有可用的审批服务",
-                        tool_call_id=tc["id"],
-                    )))
-                    continue
-                approval = hitl.ask(
-                    decision.reason or f"模型请求执行工具 {tc['name']}，是否允许？",
-                    tool=tc["name"], args=tc["args"], session_id=session_id,
+            pending.append((idx, tc, decision.kind))
+
+        # 审批串行等待：一次只让用户面对一个问题，避免弹窗互相打断。
+        after_approval: List[Tuple[int, Dict[str, Any], str]] = []
+        for idx, tc, kind in pending:
+            if kind != ASK:
+                after_approval.append((idx, tc, kind))
+                continue
+            # 策略链已保证 ask 只在有审批服务时出现；这里再兜一层，
+            # 避免有人传了自定义链却没传 hitl，导致 AttributeError。
+            if hitl is None:
+                early[idx] = denied(
+                    tc["name"], "需要人工审批，但当前没有可用的审批服务",
+                    tool_call_id=tc["id"],
                 )
-                verdict = await hitl.wait(approval.id, timeout=hitl_timeout)
-                if verdict != "allowed":
-                    if verdict == "denied":
-                        reason = "用户拒绝执行"
-                    elif verdict == "timeout":
-                        reason = "审批超时，已按拒绝处理"
-                    else:
-                        reason = f"审批未通过（{verdict}）"
-                    results.append(publish(aborted(tc["name"], reason,
-                                                   tool_call_id=tc["id"])))
-                    continue
-            # 单调守卫：排在审批之后、执行之前。
-            # 审批是「这一次要不要做」的一次性许可，不是「解除系统不变式」的通行证；
-            # 所以即便用户刚刚批准，守卫依然可以拒绝，且无人能推翻。
+                continue
+            approval = hitl.ask(
+                f"模型请求执行工具 {tc['name']}，是否允许？",
+                tool=tc["name"], args=tc["args"], session_id=session_id,
+            )
+            verdict = await hitl.wait(approval.id, timeout=hitl_timeout)
+            if verdict != "allowed":
+                if verdict == "denied":
+                    reason = "用户拒绝执行"
+                elif verdict == "timeout":
+                    reason = "审批超时，已按拒绝处理"
+                else:
+                    reason = f"审批未通过（{verdict}）"
+                early[idx] = aborted(tc["name"], reason, tool_call_id=tc["id"])
+                continue
+            after_approval.append((idx, tc, kind))
+
+        # 单调守卫：排在审批之后、执行之前。
+        # 审批是「这一次要不要做」的一次性许可，不是「解除系统不变式」的通行证；
+        # 所以即便用户刚刚批准，守卫依然可以拒绝，且无人能推翻。
+        executable: List[Tuple[int, Dict[str, Any]]] = []
+        for idx, tc, kind in after_approval:
             guard_denials = guard_chain.check(GuardContext(
                 tool=tc["name"], args=tc["args"] or {},
                 session_id=session_id, permission=permission,
-                approved=(decision.kind == ASK),
+                approved=(kind == ASK),
             ))
             if guard_denials:
-                results.append(publish(denied(
-                    tc["name"], "；".join(guard_denials),
-                    tool_call_id=tc["id"],
-                )))
+                early[idx] = denied(tc["name"], "；".join(guard_denials),
+                                    tool_call_id=tc["id"])
                 continue
+            executable.append((idx, tc))
+
+        # ---- 阶段二：工具主体，可并发（DSH 的 executionMode 分组）----
+        # 读类工具并发跑；写类 / 执行类 / 未知工具独占。
+        # 并发只发生在这一段，结果仍按调用顺序提交（见 run_ordered）。
+        # indices 传原始位置：前置阶段短路的调用不在队列里，不能按队列下标编号。
+        planned = plan([tc for _, tc in executable], tools_map,
+                       indices=[idx for idx, _ in executable])
+
+        async def body(item: PlannedCall) -> ToolOutcome:
+            tc = item.call
+            tool = tools_map.get(tc["name"])
             try:
-                # 走执行水线：超时熔断 + 幂等工具重试 + metrics 上报。
-                # 返回带状态的权威结果，成功/失败/超时不再靠字符串前缀猜。
                 outcome = await executor.execute_outcome(tool, tc["name"], tc["args"])
             except Exception as exc:      # executor 理论上不抛，兜底防图节点崩溃
-                results.append(publish(failed(tc["name"], str(exc),
-                                              tool_call_id=tc["id"])))
-                continue
-            outcome = replace(outcome, tool=tc["name"], tool_call_id=tc["id"])
+                return failed(tc["name"], str(exc), tool_call_id=tc["id"])
+            return replace(outcome, tool=tc["name"], tool_call_id=tc["id"])
+
+        executed = await run_ordered(planned, body)
+
+        # ---- 阶段三：后置处理 + 发布，严格按调用顺序 ----
+        # 把前置阶段的终止性结果与执行结果按原位置合并，再逐条走
+        # post-execute → finalizeContent → tools/result → ToolMessage。
+        # 这一段不并发：tools/result 观察钩子与前端事件都要求顺序确定。
+        by_index: Dict[int, ToolOutcome] = dict(early)
+        for item, outcome in zip(planned, executed):
+            if isinstance(outcome, Exception):
+                outcome = failed(item.name, str(outcome),
+                                 tool_call_id=item.tool_call_id)
+            by_index[item.index] = outcome
+
+        for idx, tc in enumerate(last.tool_calls):
+            outcome = by_index.get(idx)
+            if outcome is None:
+                outcome = failed(tc["name"], "调用未产出结果",
+                                 tool_call_id=tc["id"])
             out_str = outcome.content
             # 图片文件：read_file 返回 __IMAGE_FILE__:path，这里转成多模态 HumanMessage
             if out_str.startswith("__IMAGE_FILE__:"):
